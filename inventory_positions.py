@@ -51,13 +51,15 @@ def plot_positions(df, output):
     if "SLEV" not in df.columns:
         raise ValueError("Catalogue lacks SLEV; rebuild positions from the existing inventory.")
     valid = df.dropna(subset=["latitude", "longitude"]).copy()
+    if valid.empty:
+        raise ValueError("No valid mooring positions. Inspect the error column in the catalogue.")
     land_path = shapereader.natural_earth(resolution="10m", category="physical", name="land")
     land = prep(unary_union(list(shapereader.Reader(land_path).geometries())))
     on_land = [land.covers(Point(lon, lat)) for lon, lat in zip(valid.longitude, valid.latitude)]
-    valid["on_land"] = on_land
+    valid["on_land"] = np.asarray(on_land, dtype=bool)
     rejected = valid[valid.on_land]
     rejected.to_csv(output.with_name(output.stem + "_land_excluded.csv"), index=False)
-    valid = valid[~valid.on_land]
+    valid = valid.loc[~valid.on_land].copy()
     print(f"Land positions excluded from maps: {len(rejected)}")
     projection = ccrs.EckertIV()
     transform = ccrs.PlateCarree()
@@ -145,6 +147,13 @@ def main():
              for name, group in df.groupby("file")]
     if not tasks:
         parser.error("No physical observation files in inventory")
+    if not Path(args.path).is_dir():
+        parser.error(f"Observation directory is not accessible: {args.path}")
+    missing = [str(filename) for filename, _ in tasks if not filename.is_file()]
+    if len(missing) == len(tasks):
+        parser.error(f"None of the selected files exist. First missing file: {missing[0]}")
+    if missing:
+        print(f"Warning: {len(missing)} selected files are missing; first: {missing[0]}", flush=True)
     print(f"Selected {len(tasks)} files", flush=True)
     results = []
     with ProcessPoolExecutor(max_workers=args.workers,
@@ -158,9 +167,15 @@ def main():
                              (positions.HCSP.eq(1) & positions.HCDT.eq(1))).astype(int)
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
+    errors = positions.loc[positions.error.ne("")]
+    print(f"Position errors: {len(errors)}")
+    if not errors.empty:
+        print(errors.error.value_counts().head(5).to_string())
+        errors.to_csv(output.with_name(output.stem + "_errors.csv"), index=False)
+    if len(errors) == len(positions):
+        raise SystemExit("All position reads failed; existing catalogue preserved. See errors CSV.")
     positions.to_csv(output, index=False)
     print(f"Catalogue saved: {output}")
-    print(f"Position errors: {positions.error.ne('').sum()}")
     if not args.no_map:
         plot_positions(positions, output.with_name(output.stem + "_map"))
 
