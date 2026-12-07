@@ -1,41 +1,77 @@
 #!/usr/bin/env python
-#SBATCH -J CLASS2_MOOR
+#SBATCH -J CLASS2_SURFACE
 #SBATCH -A cmems
-#SBATCH -p normal256 
-#SBATCH -N 12
-#SBATCH -e NEW_CLASS2_MOOR_hourly_PQD_GLO12V4_202610_job%j.e
-#SBATCH -o NEW_CLASS2_MOOR_hourly_PQD_GLO12V4_202610_job%j.o
-#SBATCH --ntasks-per-node=12
+#SBATCH -p normal256
+#SBATCH -N 1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=1
 #SBATCH --time=4:30:00
+#SBATCH -e CLASS2_SURFACE_%j.e
+#SBATCH -o CLASS2_SURFACE_%j.o
 
-import shlex,subprocess
-import os,sys,getopt
-import resource
-
-# ********************** Set Stack unlimited **********************************
-
-resource.setrlimit(resource.RLIMIT_STACK, (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
+"""Submit hourly surface Class2 generation, or the legacy MPI workflow."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
 
 
-# ********************** Source environnement *********************************
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--month", default="202611")
+    parser.add_argument("--system", choices=["GLO12V4", "GLO12V5"],
+                        default="GLO12V4")
+    parser.add_argument("--variables", nargs="+", choices=["SST", "SSS", "U", "V"],
+                        default=["SST", "SSS", "U", "V"])
+    parser.add_argument("--workdir", default=str(Path(__file__).resolve().parent))
+    parser.add_argument("--python-bin", default="/home/ext/mr/smer/regnierc/anaconda3/envs/env_py38_bis/bin/python")
+    parser.add_argument("--output", default=None)
+    parser.add_argument("--obs-path")
+    parser.add_argument("--max-depth", type=float, default=6.)
+    parser.add_argument("--max-distance-km", type=float, default=15.)
+    parser.add_argument("--tolerance-minutes", type=float, default=30.)
+    parser.add_argument("--geographic-currents", action="store_true")
+    parser.add_argument("--derived-currents", action="store_true")
+    parser.add_argument("--legacy", action="store_true")
+    parser.add_argument("--legacy-ranks", type=int, default=144)
+    parser.add_argument("--time-step", choices=["hourly", "daily"], default="hourly")
+    parser.add_argument("--old-obs", choices=["new", "old"], default="new")
+    args = parser.parse_args()
+    workdir = Path(args.workdir).resolve()
+    os.chdir(workdir)
+    env = os.environ.copy()
+    env["HDF5_USE_FILE_LOCKING"] = "FALSE"
+    for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        env[name] = "1"
+    if args.legacy:
+        allocated = int(env.get("SLURM_NTASKS", args.legacy_ranks))
+        if allocated < args.legacy_ranks:
+            parser.error("Legacy mode requires --ntasks >= --legacy-ranks in sbatch")
+        cmd = [str(Path(args.python_bin).with_name("mpirun")), "-np",
+               str(args.legacy_ranks), args.python_bin,
+               "exe_colloc_mooring_multi.py", args.system, args.month,
+               args.time_step, args.old_obs]
+    else:
+        if args.time_step != "hourly" or args.old_obs != "new":
+            parser.error("Surface mode supports hourly monthly observations only")
+        if any(v in ("U", "V") for v in args.variables) and not args.geographic_currents:
+            parser.error("Confirm geographic uos/vos orientation with --geographic-currents, or select SST SSS")
+        output = args.output or "/scratch/work/regnierc/CLASS2/SURFACE/"
+        cmd = [args.python_bin, "exe_colloc_surface.py", args.system, args.month,
+               "--variables", *args.variables, "--output", output,
+               "--max-depth", str(args.max_depth),
+               "--max-distance-km", str(args.max_distance_km),
+               "--tolerance-minutes", str(args.tolerance_minutes)]
+        if args.obs_path:
+            cmd.extend(["--obs-path", args.obs_path])
+        if args.geographic_currents:
+            cmd.append("--geographic-currents")
+        if args.derived_currents:
+            cmd.append("--derived-currents")
+    print("Launching:", " ".join(cmd), flush=True)
+    subprocess.run(cmd, env=env, check=True)
+    print("Class2 generation completed", flush=True)
 
-os.environ["HDF5_USE_FILE_LOCKING"] = "FALSE"
-pbsworkdir = "/home/ext/mr/smer/regnierc/SAVE/INSTALL/TEP_CLASS2/"
-date = 202610
-time_step = 'hourly'
-system = 'GLO12V4'
-old_obs = 'new'
 
-# **************************** Environnement ***********************************
-os.chdir(pbsworkdir)
-EXE = os.path.join(pbsworkdir,'./exe_colloc_mooring_multi.py')
-try : os.remove(os.path.join(pbsworkdir,"OK.flag"))
-except : pass
-dir_bin="/home/ext/mr/smer/regnierc/anaconda3/envs/env_py38_bis/bin/"
-#dir_bin="/home/ext/mr/smer/regnierc/anaconda3/envs/lagrangian_parcels4/bin/"
-#dir_bin="/home/ext/mr/smer/regnierc/anaconda3/envs/env_py311/bin/"
-# **************************** Python launcher *********************************
-nb_process=144
-#nb_process=120
-os.system(dir_bin+"mpirun -np "+str(nb_process)+" "+dir_bin+"python %s %s %s %s %s" \
-        %(EXE, system, date, time_step, old_obs))
+if __name__ == "__main__":
+    main()
