@@ -43,7 +43,7 @@ def plot_positions(df, output):
     import cartopy.feature as cfeature
 
     valid = df.dropna(subset=["latitude", "longitude"])
-    projection = ccrs.Robinson()
+    projection = ccrs.EckertIV()
     transform = ccrs.PlateCarree()
     fig, axes = plt.subplots(2, 2, figsize=(16, 10),
                              subplot_kw={"projection": projection})
@@ -65,7 +65,7 @@ def plot_positions(df, output):
     for ax in axes.flat:
         ax.set_global()
         ax.add_feature(cfeature.OCEAN.with_scale("110m"), facecolor="#eaf3f8")
-        ax.add_feature(cfeature.LAND.with_scale("110m"), facecolor="#dddddd")
+        ax.add_feature(cfeature.LAND.with_scale("110m"), facecolor="#bdbdbd")
         ax.coastlines(resolution="110m", linewidth=0.5)
         ax.gridlines(crs=transform, linewidth=0.4, color="gray",
                      alpha=0.5, linestyle="--",
