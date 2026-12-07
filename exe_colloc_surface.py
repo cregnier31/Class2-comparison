@@ -68,6 +68,7 @@ def run_field(args, cfg, key, obs_files):
         if not times.is_unique:
             raise ValueError("Duplicate model timestamps")
         errors = []
+        written = set()
         count = 0
         for path in obs_files:
             try:
@@ -108,7 +109,16 @@ def run_field(args, cfg, key, obs_files):
                     model_longitude=float(lo.values[ij]), model_latitude=float(la.values[ij]),
                     distance_km=float(km), model_system=args.system,
                     max_depth_m=args.max_depth, tolerance_minutes=args.tolerance_minutes)
-                obs.to_netcdf(output / (path.stem + "_" + key + ".nc"))
+                station = path.stem.split("_MO_", 1)[-1]
+                if station.endswith("_" + args.month):
+                    station = station[:-(len(args.month) + 1)]
+                obs_code = {"SST": "TEMP", "SSS": "PSAL", "U": "EWCT", "V": "NSCT"}[key]
+                name = f"{station}_MOD_TS_GLOMFC-PU_{args.system}_{args.month}_{obs_code}.nc"
+                if name in written:
+                    raise ValueError(f"Duplicate station output name: {name}")
+                obs.attrs["station"] = station
+                obs.to_netcdf(output / name)
+                written.add(name)
                 count += 1
             except Exception as exc:
                 errors.append({"file": path.name, "error": str(exc)})
