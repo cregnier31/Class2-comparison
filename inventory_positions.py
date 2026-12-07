@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-VARIABLES = ["TEMP", "PSAL", "EWCT", "NSCT", "HCSP", "HCDT"]
+VARIABLES = ["TEMP", "PSAL", "EWCT", "NSCT", "HCSP", "HCDT", "SLEV"]
 
 
 def read_position(task):
@@ -48,6 +48,8 @@ def plot_positions(df, output):
     from shapely.prepared import prep
     from cartopy.mpl.ticker import LongitudeFormatter, LatitudeFormatter
 
+    if "SLEV" not in df.columns:
+        raise ValueError("Catalogue lacks SLEV; rebuild positions from the existing inventory.")
     valid = df.dropna(subset=["latitude", "longitude"]).copy()
     land_path = shapereader.natural_earth(resolution="10m", category="physical", name="land")
     land = prep(unary_union(list(shapereader.Reader(land_path).geometries())))
@@ -59,12 +61,13 @@ def plot_positions(df, output):
     print(f"Land positions excluded from maps: {len(rejected)}")
     projection = ccrs.EckertIV()
     transform = ccrs.PlateCarree()
-    fig, axes = plt.subplots(2, 2, figsize=(20, 13),
+    fig, axes = plt.subplots(3, 2, figsize=(24, 19),
                              subplot_kw={"projection": projection})
     categories = [
         ("TEMP", "Temperature", "#d62728", "o"),
         ("PSAL", "Salinity", "#1f77b4", "^"),
         ("currents", "Horizontal currents", "#2ca02c", "s"),
+        ("SLEV", "Sea level", "#9467bd", "D"),
     ]
 
     def scatter(ax, key, label, color, marker, size=22):
@@ -90,27 +93,28 @@ def plot_positions(df, output):
         gl.right_labels = False
         gl.geo_labels = False
         gl.rotate_labels = False
-        gl.xlabel_style = {"size": 12}
-        gl.ylabel_style = {"size": 12}
+        gl.xlabel_style = {"size": 16}
+        gl.ylabel_style = {"size": 16}
         gl.xformatter = LongitudeFormatter()
         gl.yformatter = LatitudeFormatter()
     for ax, (key, label, color, marker) in zip(axes.flat, categories):
         count = scatter(ax, key, label, color, marker)
-        ax.set_title(f"{label} — {count} files", loc="left", fontweight="bold", fontsize=15, pad=20)
-    ax = axes.flat[3]
+        ax.set_title(f"{label} — {count} files", loc="left", fontweight="bold", fontsize=20, pad=16)
+    ax = axes.flat[4]
+    axes.flat[5].set_visible(False)
     for key, label, color, marker in categories:
         scatter(ax, key, label, color, marker)
     ax.set_title(f"All physical moorings — {len(valid)} files", loc="left",
-                 fontweight="bold", fontsize=15, pad=20)
+                 fontweight="bold", fontsize=20, pad=16)
     ax.legend(loc="lower center", bbox_to_anchor=(0.5, -0.23),
-              ncol=3, fontsize=11, frameon=False)
-    fig.suptitle("Physical mooring observation coverage", fontsize=18)
+              ncol=2, fontsize=14, frameon=False)
+    fig.suptitle("Physical mooring observation coverage", fontsize=26)
     fig.text(0.5, 0.02,
              "Variable availability, not QC-approved coverage. "
              "Representative mean position per file; land positions excluded; categories may overlap.",
              ha="center", fontsize=10)
-    fig.subplots_adjust(left=0.07, right=0.97, bottom=0.13, top=0.90,
-                        wspace=0.20, hspace=0.42)
+    fig.subplots_adjust(left=0.07, right=0.97, bottom=0.10, top=0.92,
+                        wspace=0.14, hspace=0.32)
     for suffix in (".png", ".pdf"):
         target = output.with_suffix(suffix)
         fig.savefig(target, dpi=300, bbox_inches="tight")
