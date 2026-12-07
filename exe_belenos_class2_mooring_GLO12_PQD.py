@@ -23,7 +23,7 @@ def main():
                         default="GLO12V4")
     parser.add_argument("--variables", nargs="+", choices=["SST", "SSS", "U", "V"],
                         default=["SST", "SSS", "U", "V"])
-    parser.add_argument("--workdir", default=str(Path(__file__).resolve().parent))
+    parser.add_argument("--workdir", default=os.environ.get("SLURM_SUBMIT_DIR", str(Path(__file__).resolve().parent)))
     parser.add_argument("--python-bin", default="/home/ext/mr/smer/regnierc/anaconda3/envs/env_py38_bis/bin/python")
     parser.add_argument("--output", default=None)
     parser.add_argument("--obs-path")
@@ -38,7 +38,11 @@ def main():
     parser.add_argument("--old-obs", choices=["new", "old"], default="new")
     args = parser.parse_args()
     workdir = Path(args.workdir).resolve()
+    executable = workdir / ("exe_colloc_mooring_multi.py" if args.legacy else "exe_colloc_surface.py")
+    if not executable.is_file():
+        parser.error(f"Executable not found: {executable}; specify --workdir")
     os.chdir(workdir)
+    print(f"Working directory: {workdir}", flush=True)
     env = os.environ.copy()
     env["HDF5_USE_FILE_LOCKING"] = "FALSE"
     for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
@@ -49,7 +53,7 @@ def main():
             parser.error("Legacy mode requires --ntasks >= --legacy-ranks in sbatch")
         cmd = [str(Path(args.python_bin).with_name("mpirun")), "-np",
                str(args.legacy_ranks), args.python_bin,
-               "exe_colloc_mooring_multi.py", args.system, args.month,
+               str(executable), args.system, args.month,
                args.time_step, args.old_obs]
     else:
         if args.time_step != "hourly" or args.old_obs != "new":
@@ -57,7 +61,7 @@ def main():
         if any(v in ("U", "V") for v in args.variables) and not args.geographic_currents:
             parser.error("Confirm geographic uos/vos orientation with --geographic-currents, or select SST SSS")
         output = args.output or "/scratch/work/regnierc/CLASS2/SURFACE/"
-        cmd = [args.python_bin, "exe_colloc_surface.py", args.system, args.month,
+        cmd = [args.python_bin, str(executable), args.system, args.month,
                "--variables", *args.variables, "--output", output,
                "--max-depth", str(args.max_depth),
                "--max-distance-km", str(args.max_distance_km),
