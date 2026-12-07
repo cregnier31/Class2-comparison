@@ -42,10 +42,24 @@ def plot_positions(df, output):
     import cartopy.crs as ccrs
     import cartopy.feature as cfeature
 
-    valid = df.dropna(subset=["latitude", "longitude"])
+    from cartopy.io import shapereader
+    from shapely.geometry import Point
+    from shapely.ops import unary_union
+    from shapely.prepared import prep
+    from cartopy.mpl.ticker import LongitudeFormatter, LatitudeFormatter
+
+    valid = df.dropna(subset=["latitude", "longitude"]).copy()
+    land_path = shapereader.natural_earth(resolution="10m", category="physical", name="land")
+    land = prep(unary_union(list(shapereader.Reader(land_path).geometries())))
+    on_land = [land.covers(Point(lon, lat)) for lon, lat in zip(valid.longitude, valid.latitude)]
+    valid["on_land"] = on_land
+    rejected = valid[valid.on_land]
+    rejected.to_csv(output.with_name(output.stem + "_land_excluded.csv"), index=False)
+    valid = valid[~valid.on_land]
+    print(f"Land positions excluded from maps: {len(rejected)}")
     projection = ccrs.EckertIV()
     transform = ccrs.PlateCarree()
-    fig, axes = plt.subplots(2, 2, figsize=(16, 10),
+    fig, axes = plt.subplots(2, 2, figsize=(20, 13),
                              subplot_kw={"projection": projection})
     categories = [
         ("TEMP", "Temperature", "#d62728", "o"),
@@ -53,7 +67,7 @@ def plot_positions(df, output):
         ("currents", "Horizontal currents", "#2ca02c", "s"),
     ]
 
-    def scatter(ax, key, label, color, marker, size=12):
+    def scatter(ax, key, label, color, marker, size=22):
         subset = valid[valid[key] == 1]
         ax.scatter(subset.longitude, subset.latitude, s=size,
                    color=color, marker=marker, alpha=0.8,
@@ -67,26 +81,36 @@ def plot_positions(df, output):
         ax.add_feature(cfeature.OCEAN.with_scale("110m"), facecolor="#eaf3f8")
         ax.add_feature(cfeature.LAND.with_scale("110m"), facecolor="#bdbdbd")
         ax.coastlines(resolution="110m", linewidth=0.5)
-        ax.gridlines(crs=transform, linewidth=0.4, color="gray",
-                     alpha=0.5, linestyle="--",
-                     xlocs=np.arange(-180, 181, 60),
-                     ylocs=np.arange(-60, 61, 30))
+        gl = ax.gridlines(crs=transform, linewidth=0.5, color="gray",
+                          alpha=0.6, linestyle="--", draw_labels=True,
+                          xlocs=np.arange(-180, 181, 30),
+                          ylocs=np.arange(-80, 81, 20),
+                          x_inline=False, y_inline=False)
+        gl.top_labels = False
+        gl.right_labels = False
+        gl.geo_labels = False
+        gl.rotate_labels = False
+        gl.xlabel_style = {"size": 12}
+        gl.ylabel_style = {"size": 12}
+        gl.xformatter = LongitudeFormatter()
+        gl.yformatter = LatitudeFormatter()
     for ax, (key, label, color, marker) in zip(axes.flat, categories):
         count = scatter(ax, key, label, color, marker)
-        ax.set_title(f"{label} — {count} files", loc="left", fontweight="bold")
+        ax.set_title(f"{label} — {count} files", loc="left", fontweight="bold", fontsize=15, pad=20)
     ax = axes.flat[3]
     for key, label, color, marker in categories:
         scatter(ax, key, label, color, marker)
-    ax.set_title(f"Combined coverage — {len(valid)} files", loc="left",
-                 fontweight="bold")
-    ax.legend(loc="lower center", bbox_to_anchor=(0.5, -0.15),
-              ncol=3, fontsize=8, frameon=False)
+    ax.set_title(f"All physical moorings — {len(valid)} files", loc="left",
+                 fontweight="bold", fontsize=15, pad=20)
+    ax.legend(loc="lower center", bbox_to_anchor=(0.5, -0.23),
+              ncol=3, fontsize=11, frameon=False)
     fig.suptitle("Physical mooring observation coverage", fontsize=18)
     fig.text(0.5, 0.02,
              "Variable availability, not QC-approved coverage. "
-             "Representative mean position per file; categories may overlap.",
+             "Representative mean position per file; land positions excluded; categories may overlap.",
              ha="center", fontsize=10)
-    fig.tight_layout(rect=(0, 0.06, 1, 0.95))
+    fig.subplots_adjust(left=0.07, right=0.97, bottom=0.13, top=0.90,
+                        wspace=0.20, hspace=0.42)
     for suffix in (".png", ".pdf"):
         target = output.with_suffix(suffix)
         fig.savefig(target, dpi=300, bbox_inches="tight")
@@ -96,14 +120,21 @@ def plot_positions(df, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--path", required=True)
-    parser.add_argument("--inventory", required=True)
+    parser.add_argument("--path")
+    parser.add_argument("--inventory")
+    parser.add_argument("--plot-only", action="store_true", help="Plot an existing --output CSV without reading NetCDF files")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--output", default="mooring_positions.csv")
     parser.add_argument("--no-map", action="store_true")
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be positive")
+    if args.plot_only:
+        output = Path(args.output)
+        plot_positions(pd.read_csv(output), output.with_name(output.stem + "_map"))
+        return
+    if not args.path or not args.inventory:
+        parser.error("--path and --inventory are required unless --plot-only is used")
     df = pd.read_csv(args.inventory)
     df = df[df.variable.isin(VARIABLES)]
     tasks = [(Path(args.path) / name, set(group.variable))
