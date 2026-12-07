@@ -1,0 +1,149 @@
+#!/usr/bin/env python
+"""Hourly surface Class2 collocation on native model T/U/V grids.
+
+Hindcast only. Output is paired observation/model NetCDF, separate from legacy
+Class2 products. Model coordinates and velocity orientation must be verified.
+"""
+import argparse
+import configparser
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import xarray as xr
+from scipy.spatial import cKDTree
+from modules.observations import read_physical_mooring, select_surface
+
+FIELDS = {
+    "SST": ("temperature", "tos", "2DT-oce"),
+    "SSS": ("salinity", "sos", "2DT-oce"),
+    "U": ("u", "uos", "2DU-oce"),
+    "V": ("v", "vos", "2DV-oce"),
+}
+
+
+def xyz(lon, lat):
+    lon, lat = np.deg2rad(lon), np.deg2rad(lat)
+    return np.stack((np.cos(lat)*np.cos(lon), np.cos(lat)*np.sin(lon),
+                     np.sin(lat)), axis=-1)
+
+
+def model_grid(ds, field):
+    for lon, lat in (("nav_lon", "nav_lat"), ("longitude", "latitude"),
+                     ("lon", "lat")):
+        if lon in ds and lat in ds:
+            lo, la = xr.broadcast(ds[lon], ds[lat])
+            dims = tuple(d for d in field.dims if d != "time_counter")
+            if set(lo.dims) != set(dims):
+                raise ValueError("Model coordinate dimensions do not match field")
+            return lo.transpose(*dims), la.transpose(*dims), dims
+    raise ValueError("Native model longitude/latitude not found")
+
+
+def run_field(args, cfg, key, obs_files):
+    quantity, variable, suffix = FIELDS[key]
+    start = pd.Timestamp(args.month + "01")
+    end = start + pd.offsets.MonthBegin(1)
+    root = Path(cfg["input_dir"]["dir_mod_hebdo"])
+    naming = cfg["nomenclature_file"]
+    prefix = naming["system"] + naming["grid"] + "_1h" + naming["mean"] + "_"
+    files = sorted({p for day in pd.date_range(start, end - pd.Timedelta(days=1))
+                    for p in root.glob(prefix + day.strftime("%Y%m%d") + "*" + suffix + "*.nc")})
+    if not files:
+        raise FileNotFoundError(f"No {suffix} files under {root} for {args.month}")
+    output = Path(args.output) / args.system / args.month / key
+    output.mkdir(parents=True, exist_ok=True)
+    with xr.open_mfdataset(files, combine="by_coords", data_vars="minimal",
+                           coords="minimal", compat="override") as ds:
+        field = ds[variable]
+        lo, la, dims = model_grid(ds, field)
+        first = field.isel(time_counter=0).transpose(*dims).values
+        wet = np.isfinite(first) & (np.abs(first) < 1e20)
+        wet &= np.isfinite(lo.values) & np.isfinite(la.values)
+        flat = np.flatnonzero(wet)
+        if not flat.size:
+            raise ValueError("No valid model grid cells")
+        tree = cKDTree(xyz(lo.values.ravel()[flat], la.values.ravel()[flat]))
+        field = field.sortby("time_counter")
+        times = pd.DatetimeIndex(field.time_counter.values)
+        if not times.is_unique:
+            raise ValueError("Duplicate model timestamps")
+        errors = []
+        count = 0
+        for path in obs_files:
+            try:
+                obs = read_physical_mooring(path, quantity,
+                    allow_derived_currents=args.derived_currents)
+                if obs is None:
+                    continue
+                obs = select_surface(obs, args.max_depth)
+                obs = obs.where((obs.time >= np.datetime64(start)) &
+                                (obs.time < np.datetime64(end)), drop=True)
+                if not obs.observation.notnull().any().item():
+                    continue
+                lat = float(obs.latitude.mean(skipna=True))
+                lon_rad = np.deg2rad(obs.longitude.values)
+                lon = float(np.rad2deg(np.arctan2(np.nanmean(np.sin(lon_rad)),
+                                                  np.nanmean(np.cos(lon_rad)))))
+                if not np.isfinite(lat) or not np.isfinite(lon):
+                    raise ValueError("Invalid observation position")
+                chord, idx = tree.query(xyz(lon, lat))
+                km = 6371 * 2 * np.arcsin(min(1., chord / 2))
+                if km > args.max_distance_km:
+                    raise ValueError(f"Nearest wet cell too far: {km:.2f} km")
+                ij = np.unravel_index(flat[idx], wet.shape)
+                series = field.isel(dict(zip(dims, ij)))
+                ot = pd.DatetimeIndex(obs.time.values)
+                indices = times.get_indexer(ot, method="nearest",
+                    tolerance=pd.Timedelta(minutes=args.tolerance_minutes))
+                safe = np.maximum(indices, 0)
+                values = series.isel(time_counter=xr.DataArray(safe, dims="time")).values
+                values = np.asarray(values, dtype=float)
+                values[(indices < 0) | (np.abs(values) >= 1e20)] = np.nan
+                mt = times.values[safe].copy()
+                mt[indices < 0] = np.datetime64("NaT")
+                obs["model"] = ("time", values)
+                obs["model_time"] = ("time", mt)
+                obs["model"].attrs["units"] = field.attrs.get("units", "")
+                obs.attrs.update(model_variable=variable, model_grid=suffix,
+                    model_longitude=float(lo.values[ij]), model_latitude=float(la.values[ij]),
+                    distance_km=float(km), model_system=args.system,
+                    max_depth_m=args.max_depth, tolerance_minutes=args.tolerance_minutes)
+                obs.to_netcdf(output / (path.stem + "_" + key + ".nc"))
+                count += 1
+            except Exception as exc:
+                errors.append({"file": path.name, "error": str(exc)})
+        pd.DataFrame(errors, columns=["file", "error"]).to_csv(output / "errors.csv", index=False)
+        print(f"{key}: {count} outputs, {len(errors)} errors", flush=True)
+        return count
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("system")
+    p.add_argument("month")
+    p.add_argument("--variables", nargs="+", choices=list(FIELDS), default=list(FIELDS))
+    p.add_argument("--obs-path")
+    p.add_argument("--output", required=True)
+    p.add_argument("--max-depth", type=float, default=6.)
+    p.add_argument("--max-distance-km", type=float, default=15.)
+    p.add_argument("--tolerance-minutes", type=float, default=30.)
+    p.add_argument("--derived-currents", action="store_true")
+    p.add_argument("--geographic-currents", action="store_true",
+                   help="Confirm uos/vos are geographic east/north components")
+    args = p.parse_args()
+    if any(k in ("U", "V") for k in args.variables) and not args.geographic_currents:
+        p.error("Verify model current orientation, then pass --geographic-currents")
+    cfg = configparser.ConfigParser()
+    if not cfg.read(Path(__file__).parent / "cfg" / f"config_{args.system}_CL2.cfg"):
+        p.error("Model configuration not found")
+    root = Path(args.obs_path or Path(cfg["input_dir"]["dir_obs"]) / args.month)
+    obs_files = sorted(root.glob("*.nc"))
+    if not obs_files:
+        p.error(f"No observation files under {root}")
+    total = sum(run_field(args, cfg, key, obs_files) for key in args.variables)
+    if not total:
+        raise SystemExit("No collocations produced; inspect errors.csv")
+
+
+if __name__ == "__main__":
+    main()
