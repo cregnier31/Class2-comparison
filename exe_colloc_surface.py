@@ -70,16 +70,27 @@ def run_field(args, cfg, key, obs_files):
         errors = []
         written = set()
         count = 0
+        diagnostics = dict(inspected=0, absent_variable=0, no_valid_qc_depth=0,
+                           no_surface_data=0, no_data_in_month=0, no_model_pairs=0)
         for path in obs_files:
+            diagnostics['inspected'] += 1
             try:
                 obs = read_physical_mooring(path, quantity,
                     allow_derived_currents=args.derived_currents)
                 if obs is None:
+                    diagnostics['absent_variable'] += 1
+                    continue
+                if not obs.observation.notnull().any().item():
+                    diagnostics['no_valid_qc_depth'] += 1
                     continue
                 obs = select_surface(obs, args.max_depth)
+                if not obs.observation.notnull().any().item():
+                    diagnostics['no_surface_data'] += 1
+                    continue
                 obs = obs.where((obs.time >= np.datetime64(start)) &
                                 (obs.time < np.datetime64(end)), drop=True)
                 if not obs.observation.notnull().any().item():
+                    diagnostics['no_data_in_month'] += 1
                     continue
                 lat = float(obs.latitude.mean(skipna=True))
                 lon_rad = np.deg2rad(obs.longitude.values)
@@ -102,6 +113,9 @@ def run_field(args, cfg, key, obs_files):
                 values[(indices < 0) | (np.abs(values) >= 1e20)] = np.nan
                 mt = times.values[safe].copy()
                 mt[indices < 0] = np.datetime64("NaT")
+                if not np.any(np.isfinite(values) & np.isfinite(obs.observation.values)):
+                    diagnostics["no_model_pairs"] += 1
+                    continue
                 obs["model"] = ("time", values)
                 obs["model_time"] = ("time", mt)
                 obs["model"].attrs["units"] = field.attrs.get("units", "")
@@ -123,7 +137,9 @@ def run_field(args, cfg, key, obs_files):
             except Exception as exc:
                 errors.append({"file": path.name, "error": str(exc)})
         pd.DataFrame(errors, columns=["file", "error"]).to_csv(output / "errors.csv", index=False)
-        print(f"{key}: {count} outputs, {len(errors)} errors", flush=True)
+        diagnostics.update(outputs=count, errors=len(errors))
+        pd.DataFrame([diagnostics]).to_csv(output / "diagnostics.csv", index=False)
+        print(f"{key}: {diagnostics}", flush=True)
         return count
 
 
