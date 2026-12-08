@@ -27,6 +27,14 @@ def _aligned(array, template):
     return array.broadcast_like(template).transpose(*template.dims)
 
 
+def _valid_qc(qc, accepted_qc):
+    """Accept equivalent numeric and character QC flags, including decoded floats."""
+    if qc.dtype.kind in "biuf":
+        return qc.isin(list(accepted_qc))
+    return qc.astype(str).str.strip().isin(
+        [str(q) for q in accepted_qc] + [str(float(q)) for q in accepted_qc])
+
+
 def _measurement(ds, name, accepted_qc):
     data = ds[name]
     if set(data.dims) not in ({"TIME"}, {"TIME", "DEPTH"}):
@@ -37,7 +45,7 @@ def _measurement(ds, name, accepted_qc):
                          str(data.attrs.get("units")))
     qc = _aligned(ds[name + "_QC"], data)
     # Handle both numeric and character QC flags.
-    valid = qc.astype(str).isin([str(q) for q in accepted_qc])
+    valid = _valid_qc(qc, accepted_qc)
     data = data.where(valid & np.isfinite(data))
     depth = _aligned(ds["DEPH"], data)
     if depth.attrs.get("units") not in ("m", "meter", "metre", "meters", "metres"):
@@ -45,7 +53,7 @@ def _measurement(ds, name, accepted_qc):
     depth = depth.where(np.isfinite(depth) & (depth >= 0))
     if "DEPH_QC" in ds:
         dq = _aligned(ds["DEPH_QC"], data)
-        depth = depth.where(dq.astype(str).isin([str(q) for q in accepted_qc]))
+        depth = depth.where(_valid_qc(dq, accepted_qc))
     else:
         dq = xr.full_like(depth, np.nan, dtype=float)
     data = data.where(depth.notnull())
