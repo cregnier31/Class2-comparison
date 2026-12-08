@@ -5,6 +5,9 @@ Hindcast only. Output is paired observation/model NetCDF, separate from legacy
 Class2 products. Model coordinates and velocity orientation must be verified.
 """
 import argparse
+import traceback
+import dask
+from mpi4py import MPI
 import configparser
 from pathlib import Path
 import numpy as np
@@ -39,7 +42,8 @@ def model_grid(ds, field):
     raise ValueError("Native model longitude/latitude not found")
 
 
-def run_field(args, cfg, key, obs_files):
+def run_field(args, cfg, key, obs_files, comm):
+    rank = comm.Get_rank()
     quantity, variable, suffix = FIELDS[key]
     start = pd.Timestamp(args.month + "01")
     end = start + pd.offsets.MonthBegin(1)
@@ -47,22 +51,33 @@ def run_field(args, cfg, key, obs_files):
     naming = cfg["nomenclature_file"]
     prefix = naming["system"] + naming["grid"] + "_1h" + naming["mean"] + "_"
     files = sorted({p for day in pd.date_range(start, end - pd.Timedelta(days=1))
-                    for p in root.glob(prefix + day.strftime("%Y%m%d") + "*" + suffix + "*.nc")})
+                    for p in root.glob(prefix + day.strftime("%Y%m%d") + "*" + suffix + "*.nc")}) if rank == 0 else None
+    files = comm.bcast(files, root=0)
     if not files:
         raise FileNotFoundError(f"No {suffix} files under {root} for {args.month}")
     output = Path(args.output) / args.system / args.month / key
-    output.mkdir(parents=True, exist_ok=True)
+    if rank == 0:
+        output.mkdir(parents=True, exist_ok=True)
+    comm.Barrier()
     with xr.open_mfdataset(files, combine="by_coords", data_vars="minimal",
                            coords="minimal", compat="override") as ds:
         field = ds[variable]
         lo, la, dims = model_grid(ds, field)
-        first = field.isel(time_counter=0).transpose(*dims).values
-        wet = np.isfinite(first) & (np.abs(first) < 1e20)
-        wet &= np.isfinite(lo.values) & np.isfinite(la.values)
-        flat = np.flatnonzero(wet)
-        if not flat.size:
-            raise ValueError("No valid model grid cells")
-        tree = cKDTree(xyz(lo.values.ravel()[flat], la.values.ravel()[flat]))
+        # Build one spatial index per shared-memory node, not per rank.
+        node = comm.Split_type(MPI.COMM_TYPE_SHARED)
+        if node.Get_rank() == 0:
+            first = field.isel(time_counter=0).transpose(*dims).values
+            lon_grid, lat_grid = lo.values, la.values
+            wet = np.isfinite(first) & (np.abs(first) < 1e20)
+            wet &= np.isfinite(lon_grid) & np.isfinite(lat_grid)
+            flat = np.flatnonzero(wet)
+            if not flat.size:
+                raise ValueError("No valid model grid cells")
+            tree = cKDTree(xyz(lon_grid.ravel()[flat], lat_grid.ravel()[flat]))
+        # Query only the small station-position catalogue on the node leader.
+        # Each rank prepares its own observations below.
+        pending = []
+        
         field = field.sortby("time_counter")
         times = pd.DatetimeIndex(field.time_counter.values)
         if not times.is_unique:
@@ -98,11 +113,29 @@ def run_field(args, cfg, key, obs_files):
                                                   np.nanmean(np.cos(lon_rad)))))
                 if not np.isfinite(lat) or not np.isfinite(lon):
                     raise ValueError("Invalid observation position")
-                chord, idx = tree.query(xyz(lon, lat))
+                pending.append((path, obs, lon, lat))
+            except Exception as exc:
+                errors.append({"file": path.name, "error": str(exc)})
+        positions = [(lon, lat) for _, _, lon, lat in pending]
+        batches = node.gather(positions, root=0)
+        matches = None
+        if node.Get_rank() == 0:
+            matches = []
+            for batch in batches:
+                result = []
+                for lon, lat in batch:
+                    chord, idx = tree.query(xyz(lon, lat))
+                    ij = np.unravel_index(flat[idx], wet.shape)
+                    result.append((chord, ij, float(lon_grid[ij]), float(lat_grid[ij])))
+                matches.append(result)
+            del tree, flat, wet, first, lon_grid, lat_grid
+        local_matches = node.scatter(matches, root=0)
+        node.Free()
+        for (path, obs, lon, lat), (chord, ij, model_lon, model_lat) in zip(pending, local_matches):
+            try:
                 km = 6371 * 2 * np.arcsin(min(1., chord / 2))
                 if km > args.max_distance_km:
                     raise ValueError(f"Nearest wet cell too far: {km:.2f} km")
-                ij = np.unravel_index(flat[idx], wet.shape)
                 series = field.isel(dict(zip(dims, ij)))
                 ot = pd.DatetimeIndex(obs.time.values)
                 indices = times.get_indexer(ot, method="nearest",
@@ -120,7 +153,7 @@ def run_field(args, cfg, key, obs_files):
                 obs["model_time"] = ("time", mt)
                 obs["model"].attrs["units"] = field.attrs.get("units", "")
                 obs.attrs.update(model_variable=variable, model_grid=suffix,
-                    model_longitude=float(lo.values[ij]), model_latitude=float(la.values[ij]),
+                    model_longitude=model_lon, model_latitude=model_lat,
                     distance_km=float(km), model_system=args.system,
                     max_depth_m=args.max_depth, tolerance_minutes=args.tolerance_minutes)
                 station = path.stem.split("_MO_", 1)[-1]
@@ -136,11 +169,17 @@ def run_field(args, cfg, key, obs_files):
                 count += 1
             except Exception as exc:
                 errors.append({"file": path.name, "error": str(exc)})
-        pd.DataFrame(errors, columns=["file", "error"]).to_csv(output / "errors.csv", index=False)
         diagnostics.update(outputs=count, errors=len(errors))
-        pd.DataFrame([diagnostics]).to_csv(output / "diagnostics.csv", index=False)
-        print(f"{key}: {diagnostics}", flush=True)
-        return count
+        gathered = comm.gather((diagnostics, errors), root=0)
+        total = None
+        if rank == 0:
+            totals = {k: sum(d[k] for d, _ in gathered) for k in diagnostics}
+            all_errors = [e for _, batch in gathered for e in batch]
+            pd.DataFrame(all_errors, columns=["file", "error"]).to_csv(output / "errors.csv", index=False)
+            pd.DataFrame([totals]).to_csv(output / "diagnostics.csv", index=False)
+            print(f"{key}: {totals}", flush=True)
+            total = totals["outputs"]
+        return comm.bcast(total, root=0)
 
 
 def main():
@@ -163,13 +202,32 @@ def main():
     if not cfg.read(Path(__file__).parent / "cfg" / f"config_{args.system}_CL2.cfg"):
         p.error("Model configuration not found")
     root = Path(args.obs_path or Path(cfg["input_dir"]["dir_obs"]) / args.month)
-    obs_files = sorted(root.glob("*.nc"))
+    comm = MPI.COMM_WORLD
+    rank = comm.Get_rank()
+    obs_files = sorted(root.glob("*.nc")) if rank == 0 else None
+    obs_files = comm.bcast(obs_files, root=0)
     if not obs_files:
         p.error(f"No observation files under {root}")
-    total = sum(run_field(args, cfg, key, obs_files) for key in args.variables)
+    # Keep identical station names on the same rank to prevent output collisions.
+    groups = {}
+    for path in obs_files:
+        station = path.stem.split("_MO_", 1)[-1]
+        if station.endswith("_" + args.month):
+            station = station[:-(len(args.month) + 1)]
+        groups.setdefault(station, []).append(path)
+    local_files = [p for i, group in enumerate(groups.values())
+                   if i % comm.Get_size() == rank for p in group]
+    if rank == 0:
+        print(f"MPI ranks: {comm.Get_size()}, observation files: {len(obs_files)}", flush=True)
+    with dask.config.set(scheduler="synchronous"):
+        total = sum(run_field(args, cfg, key, local_files, comm) for key in args.variables)
     if not total:
         raise SystemExit("No collocations produced; inspect errors.csv")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BaseException:
+        traceback.print_exc()
+        MPI.COMM_WORLD.Abort(1)
