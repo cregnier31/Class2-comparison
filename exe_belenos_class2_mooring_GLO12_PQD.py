@@ -2,8 +2,8 @@
 #SBATCH -J CLASS2_SURFACE
 #SBATCH -A cmems
 #SBATCH -p normal256
-#SBATCH -N 1
-#SBATCH --ntasks=1
+#SBATCH -N 12
+#SBATCH --ntasks-per-node=12
 #SBATCH --cpus-per-task=1
 #SBATCH --time=4:30:00
 #SBATCH -e CLASS2_SURFACE_%j.e
@@ -61,7 +61,12 @@ def main():
         if any(v in ("U", "V") for v in args.variables) and not args.geographic_currents:
             parser.error("Confirm geographic uos/vos orientation with --geographic-currents, or select SST SSS")
         output = args.output or "/scratch/work/regnierc/CLASS2/SURFACE/"
-        cmd = [args.python_bin, str(executable), args.system, args.month,
+        nb_process = int(env.get("SLURM_NTASKS", "1"))
+        if nb_process < 1:
+            parser.error("Invalid SLURM task count")
+        print(f"Surface MPI processes: {nb_process}", flush=True)
+        cmd = [str(Path(args.python_bin).with_name("mpirun")), "-np",
+               str(nb_process), args.python_bin, str(executable), args.system, args.month,
                "--variables", *args.variables, "--output", output,
                "--max-depth", str(args.max_depth),
                "--max-distance-km", str(args.max_distance_km),
