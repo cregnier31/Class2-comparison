@@ -1,0 +1,103 @@
+#!/usr/bin/env python
+"""Station statistics and Eckert IV maps from hourly surface Class2 NetCDF."""
+import argparse
+from pathlib import Path
+import logging
+import numpy as np
+import pandas as pd
+import xarray as xr
+
+FIELDS = ('SST', 'SSS', 'U', 'V')
+UNITS = {'SST':'°C', 'SSS':'1', 'U':'m/s', 'V':'m/s', 'SPEED':'m/s'}
+
+def scalar(o,m):
+    e=m-o; n=len(e); var=np.var(o)
+    return dict(n=n, bias=np.mean(e), rmsd=np.sqrt(np.mean(e**2)),
+                mae=np.mean(abs(e)), crmsd=np.std(e),
+                corr=np.corrcoef(o,m)[0,1] if n>1 and np.std(o)>0 and np.std(m)>0 else np.nan,
+                ve=100*(1-np.var(e)/var) if var>0 else np.nan,
+                si=100*np.sqrt(np.mean(e**2))/abs(np.mean(o)) if abs(np.mean(o))>1e-10 else np.nan)
+
+def read(path):
+    with xr.open_dataset(path) as d:
+        t=pd.DatetimeIndex(d.time.values)
+        if t.has_duplicates or t.hasnans: raise ValueError('Duplicate or missing observation time')
+        def arr(k):
+            a=d[k]; return np.asarray(a.broadcast_like(d.observation).transpose('time').values)
+        f=pd.DataFrame({k:arr(k) for k in ('observation','model','depth','model_time','latitude','longitude')},index=t)
+        f=f.replace([np.inf,-np.inf],np.nan)
+        f.loc[abs(f.observation)>=1e20,'observation']=np.nan
+        f.loc[abs(f.model)>=1e20,'model']=np.nan
+        f=f.dropna(subset=['observation','model','model_time','latitude','longitude'])
+        return str(d.attrs['station']), f.sort_index(), str(d.attrs.get('source_file','')), str(d.attrs.get('source_variables',''))
+
+def position(f):
+    lon=np.deg2rad(f.longitude.to_numpy())
+    return dict(latitude=f.latitude.mean(),longitude=np.rad2deg(np.arctan2(np.sin(lon).mean(),np.cos(lon).mean())))
+
+def vector(u,v,threshold,depth_tol):
+    a=u.join(v,lsuffix='_u',rsuffix='_v',how='inner')
+    a=a[(abs(a.depth_u-a.depth_v)<=depth_tol)&(a.model_time_u==a.model_time_v)&(abs(a.latitude_u-a.latitude_v)<1e-4)&(abs((a.longitude_u-a.longitude_v+180)%360-180)<1e-4)]
+    if a.empty:return a,{}
+    o=a.observation_u.to_numpy()+1j*a.observation_v.to_numpy(); m=a.model_u.to_numpy()+1j*a.model_v.to_numpy()
+    so,sm=abs(o),abs(m); e=m-o; oc=o-o.mean(); mc=m-m.mean()
+    den=np.sqrt(np.sum(abs(oc)**2)*np.sum(abs(mc)**2)); z=np.sum(mc*np.conj(oc))/den if den>0 else complex(np.nan,np.nan)
+    good=(so>=threshold)&(sm>=threshold); angle=np.angle(m[good]*np.conj(o[good]),deg=True)
+    r=dict(n=len(a),vector_rmsd=np.sqrt(np.mean(abs(e)**2)),vector_crmsd=np.sqrt(np.mean(abs(e-e.mean())**2)),complex_corr=abs(z),rotation_deg=np.angle(z,deg=True),direction_mae=np.mean(abs(angle)) if len(angle) else np.nan,n_direction=len(angle),ke_ratio=np.mean(sm**2)/np.mean(so**2) if np.mean(so**2)>0 else np.nan,u_bias=e.real.mean(),v_bias=e.imag.mean())
+    r.update({'speed_'+k:v for k,v in scalar(so,sm).items()})
+    return a,r
+
+def maps(df, specs, title, output):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    import cartopy.crs as ccrs
+    import cartopy.feature as cf
+    from cartopy.mpl.ticker import LongitudeFormatter, LatitudeFormatter
+    fig,axes=plt.subplots(2,3,figsize=(24,12),subplot_kw={'projection':ccrs.EckertIV()})
+    for ax,(key,label,lo,hi,cmap) in zip(axes.flat,specs):
+        ax.set_global(); ax.add_feature(cf.LAND,facecolor='#bdbdbd'); ax.coastlines(linewidth=.5)
+        gl=ax.gridlines(draw_labels=True,xlocs=np.arange(-180,181,30),ylocs=np.arange(-80,81,20),x_inline=False,y_inline=False,linewidth=.35,alpha=.5)
+        gl.top_labels=False;gl.right_labels=False;gl.geo_labels=False;gl.rotate_labels=False
+        gl.xlabel_style={'size':12};gl.ylabel_style={'size':12};gl.xformatter=LongitudeFormatter();gl.yformatter=LatitudeFormatter()
+        d=df.dropna(subset=[key,'longitude','latitude']); sc=ax.scatter(d.longitude,d.latitude,c=d[key],vmin=lo,vmax=hi,cmap=cmap,s=34,edgecolors='k',linewidths=.2,transform=ccrs.PlateCarree(),zorder=5)
+        ax.set_title(f'{label} (N={len(d)})',fontsize=17,pad=14);fig.colorbar(sc,ax=ax,orientation='horizontal',pad=.13,shrink=.8,extend='both').ax.tick_params(labelsize=12)
+    fig.suptitle(title,fontsize=23);fig.subplots_adjust(left=.05,right=.96,top=.90,bottom=.08,wspace=.18,hspace=.30)
+    for ext in ('png','pdf'):fig.savefig(str(output)+'.'+ext,dpi=200,bbox_inches='tight')
+    plt.close(fig)
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--root',default='/scratch/work/regnierc/CLASS2/SURFACE');p.add_argument('--system',default='GLO12V4');p.add_argument('--month',default='202611');p.add_argument('--output');p.add_argument('--min-pairs',type=int,default=24);p.add_argument('--min-speed',type=float,default=.05);p.add_argument('--depth-tolerance',type=float,default=.1);p.add_argument('--no-maps',action='store_true');args=p.parse_args()
+    if args.min_pairs<2 or args.min_speed<=0 or args.depth_tolerance<0:p.error('Invalid thresholds')
+    logging.basicConfig(level=logging.INFO,format='%(asctime)s %(message)s');root=Path(args.root)/args.system/args.month;out=Path(args.output or root/'statistics');out.mkdir(parents=True,exist_ok=True)
+    currents={};errors=[];summary=[]
+    for key in FIELDS:
+        rows=[]; currents[key]={}
+        for path in sorted((root/key).glob('*.nc')):
+            try:
+                station,f,source,variables=read(path)
+                if station in currents[key]:raise ValueError('Duplicate station')
+                if key in ('U','V'):currents[key][station]=(f,source,variables)
+                if len(f)<args.min_pairs:continue
+                rows.append(dict(station=station,**position(f),**scalar(f.observation.to_numpy(),f.model.to_numpy())))
+            except Exception as e:errors.append(dict(file=str(path),error=str(e)))
+        df=pd.DataFrame(rows);df.to_csv(out/f'{key}_statistics.csv',index=False);summary.append((key,len(df)));logging.info('%s: %d stations',key,len(df))
+        if not df.empty and not args.no_maps:
+            unit=UNITS[key];lim={'SST':1,'SSS':.5,'U':.2,'V':.2}[key]
+            maps(df,[(k,f'{label} [{unit}]',a,b,c) for k,label,a,b,c in [('bias','Bias',-lim,lim,'RdBu_r'),('rmsd','RMSD',0,2*lim,'viridis'),('mae','MAE',0,2*lim,'viridis'),('crmsd','Centered RMSD',0,2*lim,'viridis')]]+[('ve','Variance explained [%]',-100,100,'RdBu'),('corr','Correlation',-1,1,'RdBu')],f'{args.system} {args.month} — {key}',out/f'{key}_maps')
+    rows=[]
+    for station in sorted(currents['U'].keys() & currents['V'].keys()):
+        u,us,uv=currents['U'][station];v,vs,vv=currents['V'][station]
+        if us!=vs or not us or (uv,vv) not in [('EWCT','NSCT'),('HCSP,HCDT','HCSP,HCDT')]:
+            errors.append(dict(file=station,error='Incompatible current observation sources'));continue
+        a,r=vector(u,v,args.min_speed,args.depth_tolerance)
+        if len(a)<args.min_pairs:continue
+        if r['n_direction']<args.min_pairs:r['direction_mae']=np.nan
+        rows.append(dict(station=station,**position(a.rename(columns={'longitude_u':'longitude','latitude_u':'latitude'})),**r))
+    df=pd.DataFrame(rows);df.to_csv(out/'CURRENT_statistics.csv',index=False);summary.append(('CURRENT',len(df)))
+    if not df.empty and not args.no_maps:
+        maps(df,[('vector_rmsd','Vector RMSD [m/s]',0,.4,'viridis'),('speed_bias','Speed bias [m/s]',-.2,.2,'RdBu_r'),('speed_rmsd','Speed RMSD [m/s]',0,.4,'viridis'),('direction_mae','Direction MAE [°]',0,180,'viridis'),('complex_corr','Complex correlation magnitude',0,1,'viridis'),('ke_ratio','Kinetic energy ratio',0,2,'RdBu_r')],f'{args.system} {args.month} — Current vectors',out/'CURRENT_maps')
+    pd.DataFrame(errors,columns=['file','error']).to_csv(out/'statistics_errors.csv',index=False);logging.info('FINISHED: %s; %d errors; output %s',summary,len(errors),out)
+    if not any(n for _,n in summary):raise SystemExit('No valid station statistics')
+
+if __name__=='__main__':main()
