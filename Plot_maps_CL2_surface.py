@@ -81,7 +81,7 @@ def maps(df, specs, title, output):
         width=.60*pos.width
         cax=fig.add_axes([pos.x0+(pos.width-width)/2,slot.y0,width,.006])
         cb=fig.colorbar(sc,cax=cax,orientation='horizontal',
-                        extend='min' if key in ('ve','corr') else ('both' if lo<0 else 'max'))
+                        extend='neither' if key=='corr' else ('min' if key=='ve' else ('both' if lo<0 else 'max')))
         cb.locator=MaxNLocator(nbins=5)
         cb.update_ticks()
         cb.ax.tick_params(labelsize=15,length=4)
@@ -172,7 +172,7 @@ def main():
         basin_summary(df,key,args,out)
         if not df.empty and not args.no_maps:
             unit=UNITS[key];lim={'SST':1,'SSS':.5,'U':.2,'V':.2}[key]
-            maps(df,[(k,f'{label} [{unit}]',a,b,c) for k,label,a,b,c in [('bias','Bias',-lim,lim,'RdBu_r'),('rmsd','RMSD',0,2*lim,'viridis'),('mae','MAE',0,2*lim,'viridis'),('crmsd','Centered RMSD',0,2*lim,'viridis')]]+[('ve','Variance explained [%]',-100,100,'RdBu'),('corr','Correlation',-1,1,'RdBu')],f'{args.system} {args.month} — {key}',out/f'{key}_maps_{args.month}')
+            maps(df,[(k,f'{label} [{unit}]',a,b,c) for k,label,a,b,c in [('bias','Bias',-lim,lim,'RdBu_r'),('rmsd','RMSD',0,2*lim,'viridis'),('mae','MAE',0,2*lim,'viridis'),('crmsd','Centered RMSD',0,2*lim,'viridis')]]+[('ve','Variance explained [%]',-100,100,'RdBu_r'),('corr','Correlation',-1,1,'RdBu_r')],f'{args.system} {args.month} — {key}',out/f'{key}_maps_{args.month}')
     rows=[]
     for station in sorted(currents['U'].keys() & currents['V'].keys()):
         u,us,uv=currents['U'][station];v,vs,vv=currents['V'][station]
