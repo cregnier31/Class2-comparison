@@ -55,9 +55,9 @@ def maps(df, specs, title, output):
     import cartopy.feature as cf
     from cartopy.mpl.ticker import LongitudeFormatter, LatitudeFormatter
     from matplotlib.ticker import MaxNLocator
-    fig=plt.figure(figsize=(24,21))
-    gs=fig.add_gridspec(3,2,left=.045,right=.985,bottom=.045,top=.94,
-                        wspace=.10,hspace=.22)
+    fig=plt.figure(figsize=(30,25))
+    gs=fig.add_gridspec(3,2,left=.035,right=.985,bottom=.04,top=.95,
+                        wspace=.055,hspace=.18)
     for i,(key,label,lo,hi,cmap) in enumerate(specs):
         sub=gs[i//2,i%2].subgridspec(3,1,height_ratios=[1,.045,.045],hspace=.08)
         ax=fig.add_subplot(sub[0],projection=ccrs.EckertIV())
@@ -68,18 +68,18 @@ def maps(df, specs, title, output):
                         ylocs=np.arange(-80,81,20),x_inline=False,y_inline=False,
                         linewidth=.35,alpha=.5)
         gl.top_labels=False;gl.right_labels=False;gl.geo_labels=False;gl.rotate_labels=False
-        gl.xlabel_style={'size':13};gl.ylabel_style={'size':13}
+        gl.xlabel_style={'size':16};gl.ylabel_style={'size':16}
         gl.xformatter=LongitudeFormatter();gl.yformatter=LatitudeFormatter()
         d=df.dropna(subset=[key,'longitude','latitude'])
         sc=ax.scatter(d.longitude,d.latitude,c=d[key],vmin=lo,vmax=hi,cmap=cmap,
                       s=55,edgecolors='k',linewidths=.2,transform=ccrs.PlateCarree(),zorder=5)
-        ax.set_title(f'{label} (N={len(d)})',fontsize=22,fontweight='bold',pad=12)
+        ax.set_title(f'{label} (N={len(d)})',fontsize=25,fontweight='bold',pad=12)
         # Explicit colorbar axes prevent colorbars from shrinking the map.
         ax.apply_aspect()
         pos=ax.get_position()
         slot=sub[2].get_position(fig)
-        width=.65*pos.width
-        cax=fig.add_axes([pos.x0+(pos.width-width)/2,slot.y0,width,.009])
+        width=.60*pos.width
+        cax=fig.add_axes([pos.x0+(pos.width-width)/2,slot.y0,width,.006])
         cb=fig.colorbar(sc,cax=cax,orientation='horizontal',
                         extend='min' if key in ('ve','corr') else ('both' if lo<0 else 'max'))
         cb.locator=MaxNLocator(nbins=5)
