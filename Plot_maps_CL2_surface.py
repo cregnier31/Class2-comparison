@@ -81,10 +81,10 @@ def main():
                 if len(f)<args.min_pairs:continue
                 rows.append(dict(station=station,**position(f),**scalar(f.observation.to_numpy(),f.model.to_numpy())))
             except Exception as e:errors.append(dict(file=str(path),error=str(e)))
-        df=pd.DataFrame(rows);df.to_csv(out/f'{key}_statistics.csv',index=False);summary.append((key,len(df)));logging.info('%s: %d stations',key,len(df))
+        df=pd.DataFrame(rows);df.to_csv(out/f'{key}_statistics_{args.month}.csv',index=False);summary.append((key,len(df)));logging.info('%s: %d stations',key,len(df))
         if not df.empty and not args.no_maps:
             unit=UNITS[key];lim={'SST':1,'SSS':.5,'U':.2,'V':.2}[key]
-            maps(df,[(k,f'{label} [{unit}]',a,b,c) for k,label,a,b,c in [('bias','Bias',-lim,lim,'RdBu_r'),('rmsd','RMSD',0,2*lim,'viridis'),('mae','MAE',0,2*lim,'viridis'),('crmsd','Centered RMSD',0,2*lim,'viridis')]]+[('ve','Variance explained [%]',-100,100,'RdBu'),('corr','Correlation',-1,1,'RdBu')],f'{args.system} {args.month} — {key}',out/f'{key}_maps')
+            maps(df,[(k,f'{label} [{unit}]',a,b,c) for k,label,a,b,c in [('bias','Bias',-lim,lim,'RdBu_r'),('rmsd','RMSD',0,2*lim,'viridis'),('mae','MAE',0,2*lim,'viridis'),('crmsd','Centered RMSD',0,2*lim,'viridis')]]+[('ve','Variance explained [%]',-100,100,'RdBu'),('corr','Correlation',-1,1,'RdBu')],f'{args.system} {args.month} — {key}',out/f'{key}_maps_{args.month}')
     rows=[]
     for station in sorted(currents['U'].keys() & currents['V'].keys()):
         u,us,uv=currents['U'][station];v,vs,vv=currents['V'][station]
@@ -94,10 +94,10 @@ def main():
         if len(a)<args.min_pairs:continue
         if r['n_direction']<args.min_pairs:r['direction_mae']=np.nan
         rows.append(dict(station=station,**position(a.rename(columns={'longitude_u':'longitude','latitude_u':'latitude'})),**r))
-    df=pd.DataFrame(rows);df.to_csv(out/'CURRENT_statistics.csv',index=False);summary.append(('CURRENT',len(df)))
+    df=pd.DataFrame(rows);df.to_csv(out/f'CURRENT_statistics_{args.month}.csv',index=False);summary.append(('CURRENT',len(df)))
     if not df.empty and not args.no_maps:
-        maps(df,[('vector_rmsd','Vector RMSD [m/s]',0,.4,'viridis'),('speed_bias','Speed bias [m/s]',-.2,.2,'RdBu_r'),('speed_rmsd','Speed RMSD [m/s]',0,.4,'viridis'),('direction_mae','Direction MAE [°]',0,180,'viridis'),('complex_corr','Complex correlation magnitude',0,1,'viridis'),('ke_ratio','Kinetic energy ratio',0,2,'RdBu_r')],f'{args.system} {args.month} — Current vectors',out/'CURRENT_maps')
-    pd.DataFrame(errors,columns=['file','error']).to_csv(out/'statistics_errors.csv',index=False);logging.info('FINISHED: %s; %d errors; output %s',summary,len(errors),out)
+        maps(df,[('vector_rmsd','Vector RMSD [m/s]',0,.4,'viridis'),('speed_bias','Speed bias [m/s]',-.2,.2,'RdBu_r'),('speed_rmsd','Speed RMSD [m/s]',0,.4,'viridis'),('direction_mae','Direction MAE [°]',0,180,'viridis'),('complex_corr','Complex correlation magnitude',0,1,'viridis'),('ke_ratio','Kinetic energy ratio',0,2,'RdBu_r')],f'{args.system} {args.month} — Current vectors',out/f'CURRENT_maps_{args.month}')
+    pd.DataFrame(errors,columns=['file','error']).to_csv(out/f'statistics_errors_{args.month}.csv',index=False);logging.info('FINISHED: %s; %d errors; output %s',summary,len(errors),out)
     if not any(n for _,n in summary):raise SystemExit('No valid station statistics')
 
 if __name__=='__main__':main()
