@@ -54,20 +54,83 @@ def maps(df, specs, title, output):
     import cartopy.crs as ccrs
     import cartopy.feature as cf
     from cartopy.mpl.ticker import LongitudeFormatter, LatitudeFormatter
-    fig,axes=plt.subplots(2,3,figsize=(24,12),subplot_kw={'projection':ccrs.EckertIV()})
+    fig,axes=plt.subplots(3,2,figsize=(28,22),subplot_kw={'projection':ccrs.EckertIV()})
     for ax,(key,label,lo,hi,cmap) in zip(axes.flat,specs):
         ax.set_global(); ax.add_feature(cf.LAND,facecolor='#bdbdbd'); ax.coastlines(linewidth=.5)
         gl=ax.gridlines(draw_labels=True,xlocs=np.arange(-180,181,30),ylocs=np.arange(-80,81,20),x_inline=False,y_inline=False,linewidth=.35,alpha=.5)
         gl.top_labels=False;gl.right_labels=False;gl.geo_labels=False;gl.rotate_labels=False
-        gl.xlabel_style={'size':12};gl.ylabel_style={'size':12};gl.xformatter=LongitudeFormatter();gl.yformatter=LatitudeFormatter()
-        d=df.dropna(subset=[key,'longitude','latitude']); sc=ax.scatter(d.longitude,d.latitude,c=d[key],vmin=lo,vmax=hi,cmap=cmap,s=34,edgecolors='k',linewidths=.2,transform=ccrs.PlateCarree(),zorder=5)
-        ax.set_title(f'{label} (N={len(d)})',fontsize=17,pad=14);fig.colorbar(sc,ax=ax,orientation='horizontal',pad=.13,shrink=.8,extend='both').ax.tick_params(labelsize=12)
-    fig.suptitle(title,fontsize=23);fig.subplots_adjust(left=.05,right=.96,top=.90,bottom=.08,wspace=.18,hspace=.30)
+        gl.xlabel_style={'size':16};gl.ylabel_style={'size':16};gl.xformatter=LongitudeFormatter();gl.yformatter=LatitudeFormatter()
+        d=df.dropna(subset=[key,'longitude','latitude']); sc=ax.scatter(d.longitude,d.latitude,c=d[key],vmin=lo,vmax=hi,cmap=cmap,s=65,edgecolors='k',linewidths=.2,transform=ccrs.PlateCarree(),zorder=5)
+        ax.set_title(f'{label} (N={len(d)})',fontsize=22,pad=16);fig.colorbar(sc,ax=ax,orientation='horizontal',pad=.09,shrink=.85,extend='both').ax.tick_params(labelsize=16)
+    fig.suptitle(title,fontsize=30);fig.subplots_adjust(left=.05,right=.96,top=.94,bottom=.05,wspace=.10,hspace=.25)
     for ext in ('png','pdf'):fig.savefig(str(output)+'.'+ext,dpi=200,bbox_inches='tight')
     plt.close(fig)
 
+def basin_summary(df, key, args, out):
+    """Use CMEMS polygon masks if supplied; otherwise use approximate sectors."""
+    if df.empty:
+        return
+    import pickle
+    from matplotlib.path import Path as Polygon
+    regions = {}
+    if args.region_mask:
+        # Only load trusted local pickle files.
+        with open(args.region_mask, 'rb') as f:
+            masks = pickle.load(f, encoding='latin')
+        for name, polygon in masks.items():
+            lon = df.longitude.to_numpy().copy()
+            if 'Pacific' in name:
+                lon = lon % 360
+            regions[name] = polygon.contains_points(np.column_stack([lon, df.latitude]))
+    else:
+        lon = (df.longitude.to_numpy()+180)%360-180
+        lat = df.latitude.to_numpy()
+        middle = (lat >= -60) & (lat < 66)
+        indian = (lon >= 20) & (lon < 147) & (lat < 30)
+        atlantic = (lon >= -70) & (lon < 20)
+        pacific = ~(indian | atlantic)
+        for name, mask in [('Atlantic',atlantic),('Pacific',pacific),('Indian',indian)]:
+            for band, condition in [('North',lat>=20),('Tropical',abs(lat)<20),('South',lat<=-20)]:
+                regions[band+' '+name+' sector'] = middle & mask & condition
+        regions['Arctic sector'] = lat>=66
+        regions['Southern Ocean sector'] = lat < -60
+    regions['GLOBAL'] = np.ones(len(df),dtype=bool)
+    metrics = ['vector_rmsd','speed_bias','speed_rmsd','direction_mae','complex_corr','ke_ratio'] if key=='CURRENT' else ['bias','rmsd','mae','crmsd','ve','corr']
+    rows=[]
+    for name,mask in regions.items():
+        d=df.loc[mask]
+        if d.empty: continue
+        row=dict(region=name,stations=len(d),pairs=int(d.n.sum()))
+        for metric in metrics:
+            x=d[metric].dropna()
+            row.update({metric+'_mean':x.mean(),metric+'_median':x.median(),metric+'_n':len(x),metric+'_q25':x.quantile(.25),metric+'_q75':x.quantile(.75)})
+        rows.append(row)
+    result=pd.DataFrame(rows)
+    result.to_csv(out/f'{key}_basins_{args.month}.csv',index=False)
+    if args.no_maps: return
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    fig,axes=plt.subplots(3,2,figsize=(22,max(12,len(result)*.65+8)))
+    for ax,metric in zip(axes.flat,metrics):
+        y=np.arange(len(result))
+        med=result[metric+'_median'].to_numpy()
+        lo=result[metric+'_q25'].to_numpy()
+        hi=result[metric+'_q75'].to_numpy()
+        ax.errorbar(med,y,xerr=[med-lo,hi-med],fmt='o',capsize=4)
+        ax.set_yticks(y)
+        ax.set_yticklabels([f"{r} (N={n})" for r,n in zip(result.region,result[metric+'_n'])],fontsize=10)
+        ax.invert_yaxis()
+        ax.set_title(metric.replace('_',' ').upper(),fontsize=16)
+        ax.grid(axis='x',alpha=.3)
+    fig.suptitle(f'{args.system} {args.month} — {key}: regional station medians and interquartile ranges',fontsize=20)
+    fig.tight_layout(rect=[0,0,1,.95])
+    for ext in ('png','pdf'):
+        fig.savefig(out/f'{key}_basins_{args.month}.{ext}',dpi=200,bbox_inches='tight')
+    plt.close(fig)
+
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--root',default='/scratch/work/regnierc/CLASS2/SURFACE');p.add_argument('--system',default='GLO12V4');p.add_argument('--month',default='202611');p.add_argument('--output');p.add_argument('--min-pairs',type=int,default=24);p.add_argument('--min-speed',type=float,default=.05);p.add_argument('--depth-tolerance',type=float,default=.1);p.add_argument('--no-maps',action='store_true');args=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--root',default='/scratch/work/regnierc/CLASS2/SURFACE');p.add_argument('--system',default='GLO12V4');p.add_argument('--month',default='202611');p.add_argument('--output');p.add_argument('--min-pairs',type=int,default=24);p.add_argument('--min-speed',type=float,default=.05);p.add_argument('--depth-tolerance',type=float,default=.1);p.add_argument('--no-maps',action='store_true');p.add_argument('--region-mask',help='Trusted CMEMS polygon pickle; otherwise approximate geographical sectors');args=p.parse_args()
     if args.min_pairs<2 or args.min_speed<=0 or args.depth_tolerance<0:p.error('Invalid thresholds')
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(message)s');root=Path(args.root)/args.system/args.month;out=Path(args.output or root/'statistics');out.mkdir(parents=True,exist_ok=True)
     currents={};errors=[];summary=[]
@@ -82,6 +145,7 @@ def main():
                 rows.append(dict(station=station,**position(f),**scalar(f.observation.to_numpy(),f.model.to_numpy())))
             except Exception as e:errors.append(dict(file=str(path),error=str(e)))
         df=pd.DataFrame(rows);df.to_csv(out/f'{key}_statistics_{args.month}.csv',index=False);summary.append((key,len(df)));logging.info('%s: %d stations',key,len(df))
+        basin_summary(df,key,args,out)
         if not df.empty and not args.no_maps:
             unit=UNITS[key];lim={'SST':1,'SSS':.5,'U':.2,'V':.2}[key]
             maps(df,[(k,f'{label} [{unit}]',a,b,c) for k,label,a,b,c in [('bias','Bias',-lim,lim,'RdBu_r'),('rmsd','RMSD',0,2*lim,'viridis'),('mae','MAE',0,2*lim,'viridis'),('crmsd','Centered RMSD',0,2*lim,'viridis')]]+[('ve','Variance explained [%]',-100,100,'RdBu'),('corr','Correlation',-1,1,'RdBu')],f'{args.system} {args.month} — {key}',out/f'{key}_maps_{args.month}')
@@ -95,6 +159,7 @@ def main():
         if r['n_direction']<args.min_pairs:r['direction_mae']=np.nan
         rows.append(dict(station=station,**position(a.rename(columns={'longitude_u':'longitude','latitude_u':'latitude'})),**r))
     df=pd.DataFrame(rows);df.to_csv(out/f'CURRENT_statistics_{args.month}.csv',index=False);summary.append(('CURRENT',len(df)))
+    basin_summary(df,'CURRENT',args,out)
     if not df.empty and not args.no_maps:
         maps(df,[('vector_rmsd','Vector RMSD [m/s]',0,.4,'viridis'),('speed_bias','Speed bias [m/s]',-.2,.2,'RdBu_r'),('speed_rmsd','Speed RMSD [m/s]',0,.4,'viridis'),('direction_mae','Direction MAE [°]',0,180,'viridis'),('complex_corr','Complex correlation magnitude',0,1,'viridis'),('ke_ratio','Kinetic energy ratio',0,2,'RdBu_r')],f'{args.system} {args.month} — Current vectors',out/f'CURRENT_maps_{args.month}')
     pd.DataFrame(errors,columns=['file','error']).to_csv(out/f'statistics_errors_{args.month}.csv',index=False);logging.info('FINISHED: %s; %d errors; output %s',summary,len(errors),out)
