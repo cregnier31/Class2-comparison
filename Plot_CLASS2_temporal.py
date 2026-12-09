@@ -18,8 +18,12 @@ def sector(lon,lat):
     if lat>=66:return 'Arctic sector'
     if lat< -60:return 'Southern Ocean sector'
     ocean='Indian' if 20<=lon<147 and lat<30 else ('Atlantic' if -70<=lon<20 else 'Pacific')
-    band='North' if lat>=20 else ('South' if lat<=-20 else 'Tropical')
-    return f'{band} {ocean} sector'
+    return f'{ocean} sector'
+
+def latitude_band(lat,width):
+    lo=min(90-width,int(np.floor(lat/width))*width)
+    def label(x):return f'{abs(x)}°'+('S' if x<0 else 'N' if x>0 else '')
+    return lo, f'{label(lo)}–{label(lo+width)}'
 
 def daily(o,m,args):
     e=m-o
@@ -46,7 +50,7 @@ def save(fig,out,name):
 
 def heatmaps(df,meta,key,days,out,args):
     metrics=['bias','rmsd']+(['direction_mae'] if key=='CURRENT' else [])
-    order=meta.sort_values(['region','latitude']).index
+    order=meta.sort_values(['basin','band_start','latitude']).index
     lim={'SST':1,'SSS':.5,'U':.2,'V':.2,'CURRENT':.2}[key]
     fig,axes=plt.subplots(1,len(metrics),figsize=(8*len(metrics),max(9,min(24,len(order)*.045))),squeeze=False)
     for ax,metric in zip(axes.flat,metrics):
@@ -66,14 +70,14 @@ def heatmaps(df,meta,key,days,out,args):
 
 def regional(df,key,days,out,args):
     metrics=['observation','model','bias','rmsd']+(['direction_mae'] if key=='CURRENT' else [])
-    data=pd.concat([df,df.assign(region='GLOBAL')],ignore_index=True)
+    data=pd.concat([df,df.assign(region='Basin: '+df.basin),df.assign(region='GLOBAL')],ignore_index=True)
     g=data.groupby(['region','date'])
     stats=g[metrics].agg(['median',lambda x:x.quantile(.25),lambda x:x.quantile(.75),'count'])
     stats.columns=[f'{a}_{b}' for a,b in stats.columns]
     stats=stats.rename(columns=dict([(f'{m}_<lambda_0>',f'{m}_q25') for m in metrics]+[(f'{m}_<lambda_1>',f'{m}_q75') for m in metrics]))
     stats['stations']=g.station.nunique();stats['pairs']=g.n.sum()
     stats.to_csv(out/f'{key}_regional_daily_{args.month}.csv')
-    regions=['GLOBAL']+sorted(set(df.region))
+    regions=['GLOBAL']+['Basin: '+b for b in sorted(df.basin.unique())]+df[['basin','band_start','region']].drop_duplicates().sort_values(['basin','band_start']).region.tolist()
     for page in range(0,len(regions),6):
         fig,axes=plt.subplots(2,3,figsize=(24,12))
         for ax,region in zip(axes.flat,regions[page:page+6]):
@@ -103,7 +107,7 @@ def regional(df,key,days,out,args):
         fig.tight_layout();save(fig,out,f'{key}_regional_errors_{args.month}_{page//6+1:02d}')
 
 def station_pages(df,meta,key,days,out,args):
-    rank=meta.sort_values(['region','rmsd'],ascending=[True,False]).index.tolist()
+    rank=meta.sort_values(['basin','band_start','rmsd'],ascending=[True,True,False]).index.tolist()
     def page(stations,title):
         fig,axes=plt.subplots(4,3,figsize=(20,15),sharex=True)
         for ax,station in zip(axes.flat,stations):
@@ -133,12 +137,13 @@ def main():
     p.add_argument('--min-daily-pairs',type=int,default=4)
     p.add_argument('--min-speed',type=float,default=.05);p.add_argument('--depth-tolerance',type=float,default=.1)
     p.add_argument('--region-mask',help='Trusted CMEMS polygon pickle; first matching region used')
+    p.add_argument('--latitude-band',type=int,choices=[5,10],default=10)
     args=p.parse_args()
     if args.min_pairs<2 or args.min_daily_pairs<1 or args.min_speed<=0 or args.depth_tolerance<0:p.error('Invalid thresholds')
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(message)s')
     start=pd.Timestamp(args.month+'01');end=start+pd.offsets.MonthBegin(1)
     days=pd.date_range(start,end-pd.Timedelta(days=1))
-    root=Path(args.root)/args.system/args.month;out=Path(args.output or root/'statistics'/'temporal');out.mkdir(parents=True,exist_ok=True)
+    root=Path(args.root)/args.system/args.month;out=Path(args.output or root/'statistics'/'temporal'/f'lat{args.latitude_band}deg');out.mkdir(parents=True,exist_ok=True)
     masks=None
     if args.region_mask:
         with open(args.region_mask,'rb') as f:masks=pickle.load(f,encoding='latin')
@@ -176,9 +181,12 @@ def main():
                     o=a.observation;m=a.model;pos=position(a)
                 d=daily(o,m,args)
                 if d.empty:continue
-                reg=region(pos)
-                d=d.rename_axis('date').reset_index().assign(station=station,region=reg)
-                rows.append(d);meta.append(dict(station=station,region=reg,**pos,rmsd=np.sqrt(np.mean(abs(m-o)**2))))
+                basin=region(pos)
+                band_start,band=latitude_band(pos['latitude'],args.latitude_band)
+                reg=f'{basin} | {band}'
+                tags=dict(station=station,region=reg,basin=basin,band_start=band_start,latitude_band=band)
+                d=d.rename_axis('date').reset_index().assign(**tags)
+                rows.append(d);meta.append(dict(**tags,**pos,rmsd=np.sqrt(np.mean(abs(m-o)**2))))
             except Exception as e:errors.append(dict(variable=key,station=station,error=str(e)))
         if not rows:logging.warning('%s: no eligible stations',key);continue
         df=pd.concat(rows,ignore_index=True);md=pd.DataFrame(meta).set_index('station')
