@@ -81,9 +81,13 @@ def maps(df, specs, title, output):
         width=.60*pos.width
         cax=fig.add_axes([pos.x0+(pos.width-width)/2,slot.y0,width,.009])
         cb=fig.colorbar(sc,cax=cax,orientation='horizontal',
-                        extend='neither' if key=='corr' else ('min' if key=='ve' else ('both' if lo<0 else 'max')))
+                        extend='neither' if key in ('ve','corr') else ('both' if lo<0 else 'max'))
         cb.locator=MaxNLocator(nbins=5)
         cb.update_ticks()
+        if key == 've':
+            cb.set_ticks([-100,-50,0,50,100])
+        elif key == 'corr':
+            cb.set_ticks([-1,-.5,0,.5,1])
         cb.ax.tick_params(labelsize=15,length=4)
     fig.suptitle(title,fontsize=30,fontweight='bold',y=.975)
     for ext in ('png','pdf'):
