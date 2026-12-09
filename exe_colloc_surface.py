@@ -6,6 +6,8 @@ Class2 products. Model coordinates and velocity orientation must be verified.
 """
 import argparse
 import traceback
+import time
+from datetime import datetime
 import dask
 from mpi4py import MPI
 import configparser
@@ -22,6 +24,10 @@ FIELDS = {
     "U": ("u", "uos", "2DU-oce"),
     "V": ("v", "vos", "2DV-oce"),
 }
+
+
+def log(message):
+    print(f'[{datetime.now():%Y-%m-%d %H:%M:%S}] {message}', flush=True)
 
 
 def xyz(lon, lat):
@@ -44,6 +50,9 @@ def model_grid(ds, field):
 
 def run_field(args, cfg, key, obs_files, comm):
     rank = comm.Get_rank()
+    started = time.monotonic()
+    if rank == 0:
+        log(f'{key}: START')
     quantity, variable, suffix = FIELDS[key]
     start = pd.Timestamp(args.month + "01")
     end = start + pd.offsets.MonthBegin(1)
@@ -53,6 +62,8 @@ def run_field(args, cfg, key, obs_files, comm):
     files = sorted({p for day in pd.date_range(start, end - pd.Timedelta(days=1))
                     for p in root.glob(prefix + day.strftime("%Y%m%d") + "*" + suffix + "*.nc")}) if rank == 0 else None
     files = comm.bcast(files, root=0)
+    if rank == 0:
+        log(f'{key}: {len(files)} model files discovered; opening datasets')
     if not files:
         raise FileNotFoundError(f"No {suffix} files under {root} for {args.month}")
     output = Path(args.output) / args.system / args.month / key
@@ -116,6 +127,9 @@ def run_field(args, cfg, key, obs_files, comm):
                 pending.append((path, obs, lon, lat))
             except Exception as exc:
                 errors.append({"file": path.name, "error": str(exc)})
+        prepared = comm.reduce(len(pending), op=MPI.SUM, root=0)
+        if rank == 0:
+            log(f'{key}: {prepared} moorings passed observation screening; spatial matching')
         positions = [(lon, lat) for _, _, lon, lat in pending]
         batches = node.gather(positions, root=0)
         matches = None
@@ -131,6 +145,9 @@ def run_field(args, cfg, key, obs_files, comm):
             del tree, flat, wet, first, lon_grid, lat_grid
         local_matches = node.scatter(matches, root=0)
         node.Free()
+        comm.Barrier()
+        if rank == 0:
+            log(f'{key}: spatial matching complete; extracting model series and writing NetCDF')
         for (path, obs, lon, lat), (chord, ij, model_lon, model_lat) in zip(pending, local_matches):
             try:
                 km = 6371 * 2 * np.arcsin(min(1., chord / 2))
@@ -177,7 +194,8 @@ def run_field(args, cfg, key, obs_files, comm):
             all_errors = [e for _, batch in gathered for e in batch]
             pd.DataFrame(all_errors, columns=["file", "error"]).to_csv(output / "errors.csv", index=False)
             pd.DataFrame([totals]).to_csv(output / "diagnostics.csv", index=False)
-            print(f"{key}: {totals}", flush=True)
+            log(f"{key}: {totals}")
+            log(f"{key}: FINISHED in {time.monotonic()-started:.1f} seconds")
             total = totals["outputs"]
         return comm.bcast(total, root=0)
 
@@ -220,7 +238,18 @@ def main():
     if rank == 0:
         print(f"MPI ranks: {comm.Get_size()}, observation files: {len(obs_files)}", flush=True)
     with dask.config.set(scheduler="synchronous"):
-        total = sum(run_field(args, cfg, key, local_files, comm) for key in args.variables)
+        started = time.monotonic()
+        results = {}
+        for key in args.variables:
+            results[key] = run_field(args, cfg, key, local_files, comm)
+        total = sum(results.values())
+    if rank == 0:
+        log(f"FINAL SUMMARY: {args.system} {args.month}, {comm.Get_size()} MPI ranks")
+        for key, count in results.items():
+            log(f"  {key}: {count} NetCDF files")
+        log(f"Total: {total} files; elapsed {(time.monotonic()-started)/60:.2f} minutes")
+        log(f"Output: {Path(args.output) / args.system / args.month}")
+        log("COMPLETED" if all(results.values()) else ("COMPLETED WITH EMPTY VARIABLES" if total else "FAILED: no collocations"))
     if not total:
         raise SystemExit("No collocations produced; inspect errors.csv")
 
