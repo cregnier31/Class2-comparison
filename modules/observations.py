@@ -35,7 +35,7 @@ def _valid_qc(qc, accepted_qc):
         [str(q) for q in accepted_qc] + [str(float(q)) for q in accepted_qc])
 
 
-def _measurement(ds, name, accepted_qc):
+def _measurement(ds, name, accepted_qc, accepted_depth_qc=(1, 2, 7)):
     data = ds[name]
     if set(data.dims) not in ({"TIME"}, {"TIME", "DEPTH"}):
         raise ValueError("Unsupported dimensions for " + name)
@@ -53,7 +53,7 @@ def _measurement(ds, name, accepted_qc):
     depth = depth.where(np.isfinite(depth) & (depth >= 0))
     if "DEPH_QC" in ds:
         dq = _aligned(ds["DEPH_QC"], data)
-        depth = depth.where(_valid_qc(dq, accepted_qc))
+        depth = depth.where(_valid_qc(dq, accepted_depth_qc))
     else:
         dq = xr.full_like(depth, np.nan, dtype=float)
     data = data.where(depth.notnull())
@@ -66,7 +66,7 @@ def _measurement(ds, name, accepted_qc):
 
 
 def read_physical_mooring(filename, quantity, accepted_qc=(1, 2),
-                          allow_derived_currents=False):
+                          allow_derived_currents=False, accepted_depth_qc=(1, 2, 7)):
     """Read one quantity: temperature, salinity, u or v.
 
     Return None when the required source is absent. Raise on unsupported
@@ -80,12 +80,12 @@ def read_physical_mooring(filename, quantity, accepted_qc=(1, 2),
     with xr.open_dataset(filename) as ds:
         name = sources[quantity]
         if name in ds:
-            result = _measurement(ds, name, accepted_qc)
+            result = _measurement(ds, name, accepted_qc, accepted_depth_qc)
             source = name
         elif (quantity in ("u", "v") and allow_derived_currents
               and "HCSP" in ds and "HCDT" in ds):
-            speed = _measurement(ds, "HCSP", accepted_qc)
-            direction = _measurement(ds, "HCDT", accepted_qc)
+            speed = _measurement(ds, "HCSP", accepted_qc, accepted_depth_qc)
+            direction = _measurement(ds, "HCDT", accepted_qc, accepted_depth_qc)
             speed, direction = xr.align(speed, direction, join="exact")
             angle = direction.observation
             valid = ((speed.observation >= 0) & (angle >= 0) &
@@ -116,6 +116,7 @@ def read_physical_mooring(filename, quantity, accepted_qc=(1, 2),
         result.attrs.update(quantity=quantity, source_variables=source,
                             source_file=str(filename),
                             accepted_qc=",".join(map(str, accepted_qc)),
+                            accepted_depth_qc=",".join(map(str, accepted_depth_qc)),
                             depth_qc_available=str("DEPH_QC" in ds))
         return result.load()
 
