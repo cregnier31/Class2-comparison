@@ -35,7 +35,7 @@ def _valid_qc(qc, accepted_qc):
         [str(q) for q in accepted_qc] + [str(float(q)) for q in accepted_qc])
 
 
-def _measurement(ds, name, accepted_qc, accepted_depth_qc=(1, 2, 7)):
+def _measurement(ds, name, accepted_qc, accepted_depth_qc=(1, 7)):
     data = ds[name]
     if set(data.dims) not in ({"TIME"}, {"TIME", "DEPTH"}):
         raise ValueError("Unsupported dimensions for " + name)
@@ -65,8 +65,8 @@ def _measurement(ds, name, accepted_qc, accepted_depth_qc=(1, 2, 7)):
     return result
 
 
-def read_physical_mooring(filename, quantity, accepted_qc=(1, 2),
-                          allow_derived_currents=False, accepted_depth_qc=(1, 2, 7)):
+def read_physical_mooring(filename, quantity, accepted_qc=(1,),
+                          allow_derived_currents=False, accepted_depth_qc=(1, 7)):
     """Read one quantity: temperature, salinity, u or v.
 
     Return None when the required source is absent. Raise on unsupported
