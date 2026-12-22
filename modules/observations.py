@@ -65,7 +65,7 @@ def _measurement(ds, name, accepted_qc, accepted_depth_qc=(1, 7)):
     return result
 
 
-def read_physical_mooring(filename, quantity, accepted_qc=(1,),
+def read_physical_mooring(filename, quantity, accepted_qc=None,
                           allow_derived_currents=False, accepted_depth_qc=(1, 7)):
     """Read one quantity: temperature, salinity, u or v.
 
@@ -77,6 +77,9 @@ def read_physical_mooring(filename, quantity, accepted_qc=(1,),
                "u": "EWCT", "v": "NSCT"}
     if quantity not in sources:
         raise ValueError("Unsupported quantity: " + quantity)
+    # Temperature accepts potentially correctable data by policy; other fields remain strict.
+    if accepted_qc is None:
+        accepted_qc = (1, 3) if quantity == "temperature" else (1,)
     with xr.open_dataset(filename) as ds:
         name = sources[quantity]
         if name in ds:
