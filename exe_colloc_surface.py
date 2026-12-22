@@ -5,9 +5,9 @@ Hindcast only. Output is paired observation/model NetCDF, separate from legacy
 Class2 products. Model coordinates and velocity orientation must be verified.
 """
 import argparse
-import traceback
+import logging
+import sys
 import time
-from datetime import datetime
 import dask
 from mpi4py import MPI
 import configparser
@@ -26,8 +26,9 @@ FIELDS = {
 }
 
 
-def log(message):
-    print(f'[{datetime.now():%Y-%m-%d %H:%M:%S}] {message}', flush=True)
+logging.basicConfig(level=logging.INFO, stream=sys.stdout,
+                    format="%(asctime)s %(levelname)-8s | %(name)s | %(message)s")
+logger = logging.getLogger("CLASS2_SURFACE")
 
 
 def xyz(lon, lat):
@@ -52,7 +53,7 @@ def run_field(args, cfg, key, obs_files, comm):
     rank = comm.Get_rank()
     started = time.monotonic()
     if rank == 0:
-        log(f'{key}: START')
+        logger.info(f'{key}: START')
     quantity, variable, suffix = FIELDS[key]
     start = pd.Timestamp(args.month + "01")
     end = start + pd.offsets.MonthBegin(1)
@@ -63,7 +64,7 @@ def run_field(args, cfg, key, obs_files, comm):
                     for p in root.glob(prefix + day.strftime("%Y%m%d") + "*" + suffix + "*.nc")}) if rank == 0 else None
     files = comm.bcast(files, root=0)
     if rank == 0:
-        log(f'{key}: {len(files)} model files discovered; opening datasets')
+        logger.info(f'{key}: {len(files)} model files discovered; opening datasets')
     if not files:
         raise FileNotFoundError(f"No {suffix} files under {root} for {args.month}")
     output = Path(args.output) / args.system / args.month / key
@@ -129,7 +130,7 @@ def run_field(args, cfg, key, obs_files, comm):
                 errors.append({"file": path.name, "error": str(exc)})
         prepared = comm.reduce(len(pending), op=MPI.SUM, root=0)
         if rank == 0:
-            log(f'{key}: {prepared} moorings passed observation screening; spatial matching')
+            logger.info(f'{key}: {prepared} moorings passed observation screening; spatial matching')
         positions = [(lon, lat) for _, _, lon, lat in pending]
         batches = node.gather(positions, root=0)
         matches = None
@@ -147,7 +148,7 @@ def run_field(args, cfg, key, obs_files, comm):
         node.Free()
         comm.Barrier()
         if rank == 0:
-            log(f'{key}: spatial matching complete; extracting model series and writing NetCDF')
+            logger.info(f'{key}: spatial matching complete; extracting model series and writing NetCDF')
         for (path, obs, lon, lat), (chord, ij, model_lon, model_lat) in zip(pending, local_matches):
             try:
                 km = 6371 * 2 * np.arcsin(min(1., chord / 2))
@@ -194,8 +195,10 @@ def run_field(args, cfg, key, obs_files, comm):
             all_errors = [e for _, batch in gathered for e in batch]
             pd.DataFrame(all_errors, columns=["file", "error"]).to_csv(output / "errors.csv", index=False)
             pd.DataFrame([totals]).to_csv(output / "diagnostics.csv", index=False)
-            log(f"{key}: {totals}")
-            log(f"{key}: FINISHED in {time.monotonic()-started:.1f} seconds")
+            logger.info(f"{key}: {totals}")
+            if totals["errors"]:
+                logger.warning("%s: %s station errors; see %s", key, totals["errors"], output / "errors.csv")
+            logger.info(f"{key}: FINISHED in {time.monotonic()-started:.1f} seconds")
             total = totals["outputs"]
         return comm.bcast(total, root=0)
 
@@ -236,7 +239,7 @@ def main():
     local_files = [p for i, group in enumerate(groups.values())
                    if i % comm.Get_size() == rank for p in group]
     if rank == 0:
-        print(f"MPI ranks: {comm.Get_size()}, observation files: {len(obs_files)}", flush=True)
+        logger.info("MPI ranks: %s, observation files: %s", comm.Get_size(), len(obs_files))
     with dask.config.set(scheduler="synchronous"):
         started = time.monotonic()
         results = {}
@@ -244,12 +247,12 @@ def main():
             results[key] = run_field(args, cfg, key, local_files, comm)
         total = sum(results.values())
     if rank == 0:
-        log(f"FINAL SUMMARY: {args.system} {args.month}, {comm.Get_size()} MPI ranks")
+        logger.info(f"FINAL SUMMARY: {args.system} {args.month}, {comm.Get_size()} MPI ranks")
         for key, count in results.items():
-            log(f"  {key}: {count} NetCDF files")
-        log(f"Total: {total} files; elapsed {(time.monotonic()-started)/60:.2f} minutes")
-        log(f"Output: {Path(args.output) / args.system / args.month}")
-        log("COMPLETED" if all(results.values()) else ("COMPLETED WITH EMPTY VARIABLES" if total else "FAILED: no collocations"))
+            logger.info(f"  {key}: {count} NetCDF files")
+        logger.info(f"Total: {total} files; elapsed {(time.monotonic()-started)/60:.2f} minutes")
+        logger.info(f"Output: {Path(args.output) / args.system / args.month}")
+        logger.info("COMPLETED" if all(results.values()) else ("COMPLETED WITH EMPTY VARIABLES" if total else "FAILED: no collocations"))
     if not total:
         raise SystemExit("No collocations produced; inspect errors.csv")
 
@@ -258,5 +261,5 @@ if __name__ == "__main__":
     try:
         main()
     except BaseException:
-        traceback.print_exc()
+        logger.exception("Fatal error on MPI rank %s", MPI.COMM_WORLD.Get_rank())
         MPI.COMM_WORLD.Abort(1)
