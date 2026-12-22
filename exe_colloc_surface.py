@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """Hourly surface Class2 collocation on native model T/U/V grids.
 
-Hindcast only. Output is paired observation/model NetCDF, separate from legacy
-Class2 products. Model coordinates and velocity orientation must be verified.
+Hindcast only. Output uses the legacy model-only Class2 structure with a
+separate observation/QC companion. Model coordinates and velocity orientation must be verified.
 """
 import argparse
 import logging
@@ -17,6 +17,7 @@ import pandas as pd
 import xarray as xr
 from scipy.spatial import cKDTree
 from modules.observations import read_physical_mooring, select_surface
+from modules.class2_output import write_class2
 
 FIELDS = {
     "SST": ("temperature", "tos", "2DT-oce"),
@@ -204,9 +205,6 @@ def run_field(args, cfg, key, obs_files, comm):
                         "no_time_matches" if not row["n_time_matches"] else "no_model_pairs"))
                     diagnostics["no_model_pairs"] += 1
                     continue
-                obs["model"] = ("time", values)
-                obs["model_time"] = ("time", mt)
-                obs["model"].attrs["units"] = field.attrs.get("units", "")
                 obs.attrs.update(model_variable=variable, model_grid=suffix,
                     model_longitude=model_lon, model_latitude=model_lat,
                     distance_km=float(km), model_system=args.system,
@@ -214,14 +212,17 @@ def run_field(args, cfg, key, obs_files, comm):
                 row["stage"] = "write_output"
                 station = row["station"]
                 obs_code = {"SST": "TEMP", "SSS": "PSAL", "U": "EWCT", "V": "NSCT"}[key]
-                name = f"{station}_MOD_TS_GLOMFC-PU_{args.system}_{args.month}_{obs_code}.nc"
+                name = f"{station}_MOD_TS_GLOMFC-PU_{args.month}_{obs_code}.nc"
                 if name in written:
                     raise ValueError(f"Duplicate station output name: {name}")
                 obs.attrs["station"] = station
-                obs.to_netcdf(output / name)
+                obs_path = write_class2(output / name, obs, values, mt, key,
+                    field.attrs.get("units", ""), start.strftime("%Y%m%d"),
+                    (end - pd.Timedelta(days=1)).strftime("%Y%m%d"), lon, lat)
                 written.add(name)
                 count += 1
-                row.update(status="written", reason="", output_file=name, stage="complete")
+                row.update(status="written", reason="", output_file=name,
+                           observation_file=str(obs_path.relative_to(output)), stage="complete")
             except Exception as exc:
                 row.update(status="error", reason=row["reason"] or "exception",
                            error=str(exc))
@@ -238,7 +239,7 @@ def run_field(args, cfg, key, obs_files, comm):
                        "n_after_qc_depth", "n_surface", "n_in_month",
                        "longitude", "latitude", "distance_km", "model_longitude",
                        "model_latitude", "n_time_matches", "n_model_pairs",
-                       "output_file", "error"]
+                       "output_file", "observation_file", "error"]
             pd.DataFrame(rows, columns=columns).sort_values(["station", "file"]).to_csv(
                 output / "station_diagnostics.csv", index=False)
             logger.info("%s: station diagnostics written to %s", key,
