@@ -185,7 +185,7 @@ Each field directory contains one model-only file per successfully collocated st
 
 The model file preserves the historical Class2 dimensions: unlimited time, depth=1, forecasts=4 (0, 12, 60, 204 hours). Only lead 0 contains data; unavailable forecast leads are filled with missing values. Both files encode time in hours since 1950-01-01 with Gregorian calendar. The model variable is thetao for SST (legacy identifier, source tos and sea_surface_temperature metadata), sos for SSS, uos for U and vos for V. The singleton model depth is a nominal median valid observation depth, as a reference to the observations, not a vertically interpolated model depth. Model values remain surface-only.
 
-Observation companions contain TEMP/PSAL/EWCT/NSCT, the relevant measurement QC flags (including HCSP_QC/HCDT_QC for derived currents), DEPH, DEPH_QC, LATITUDE, LONGITUDE and model_time (nearest model timestamp). Actual time-dependent measurement depths remain in the companion. Files share the same observation time axis; the plotting reader joins the two and selects forecast lead zero. Older combined files remain readable. diagnostics.csv, errors.csv and station_diagnostics.csv record outcomes for each variable.
+Observation companions contain TEMP/PSAL/EWCT/NSCT, the relevant measurement QC flags (including HCSP_QC/HCDT_QC for derived currents), DEPH, DEPH_QC, LATITUDE, LONGITUDE and model_time (nearest model timestamp). Auxiliary TIME_QC, POSITION_QC, LATITUDE_QC, LONGITUDE_QC, PRES and PRES_QC are preserved when present and alignable; they do not impose new QC filters. Actual time-dependent measurement depths remain in the companion. Files share the same observation time axis; the plotting reader joins the two and selects forecast lead zero. Older combined files remain readable. diagnostics.csv, errors.csv and station_diagnostics.csv record outcomes for each variable.
 
 ```bash
 squeue -u "$USER"
@@ -254,4 +254,4 @@ The fallback basin sectors are approximate, not official ocean boundaries. A tru
 
 ## 10. Validation notes
 
-Check model geographic current orientation, input units, station counts, error logs and representative plots before interpreting results. The latest QC and temporal changes require validation on Belenos. All scripts expose --help for their available options.
+Check model geographic current orientation, input units, station counts, error logs and representative plots before interpreting results. Run the split-writer/reader regression test with `python -m unittest discover -s tests -p test_class2_output.py`. The latest QC and temporal changes require validation on Belenos. All scripts expose --help for their available options.
