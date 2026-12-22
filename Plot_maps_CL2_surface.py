@@ -19,17 +19,42 @@ def scalar(o,m):
                 si=100*np.sqrt(np.mean(e**2))/abs(np.mean(o)) if abs(np.mean(o))>1e-10 else np.nan)
 
 def read(path):
+    """Read both split Class2 files and pre-existing paired files."""
     with xr.open_dataset(path) as d:
-        t=pd.DatetimeIndex(d.time.values)
-        if t.has_duplicates or t.hasnans: raise ValueError('Duplicate or missing observation time')
-        def arr(k):
-            a=d[k]; return np.asarray(a.broadcast_like(d.observation).transpose('time').values)
-        f=pd.DataFrame({k:arr(k) for k in ('observation','model','depth','model_time','latitude','longitude')},index=t)
-        f=f.replace([np.inf,-np.inf],np.nan)
+        t = pd.DatetimeIndex(d.time.values)
+        if t.has_duplicates or t.hasnans:
+            raise ValueError('Duplicate or missing observation time')
+        if 'observation' in d and 'model' in d:
+            def arr(k):
+                return np.asarray(d[k].broadcast_like(d.observation).transpose('time').values)
+            data = {k: arr(k) for k in ('observation','model','depth','model_time','latitude','longitude')}
+        else:
+            from modules.class2_output import observation_path
+            companion = observation_path(path)
+            with xr.open_dataset(companion) as o:
+                if not t.equals(pd.DatetimeIndex(o.time.values)):
+                    raise ValueError('Mismatched model and observation timestamps')
+                if (not d.attrs.get('pair_id') or d.attrs.get('pair_id') != o.attrs.get('pair_id') or
+                        d.attrs.get('station') != o.attrs.get('station') or
+                        d.attrs.get('source_file') != o.attrs.get('source_file') or
+                        d.attrs.get('model_system') != o.attrs.get('model_system') or
+                        o.attrs.get('model_file') != Path(path).name):
+                    raise ValueError('Mismatched model and observation files')
+                name = d.attrs['model_output_variable']
+                obs_name = d.attrs['observation_output_variable']
+                model = d[name].sel(forecasts=0).isel(depth=0).transpose('time').values
+                data = dict(model=model)
+                for k, v in [('observation', obs_name), ('depth', 'DEPH'),
+                             ('latitude', 'LATITUDE'), ('longitude', 'LONGITUDE'),
+                             ('model_time', 'model_time')]:
+                    data[k] = np.asarray(o[v].broadcast_like(o[obs_name]).transpose('time').values)
+        f = pd.DataFrame(data, index=t)
+        f = f.replace([np.inf,-np.inf],np.nan)
         f.loc[abs(f.observation)>=1e20,'observation']=np.nan
         f.loc[abs(f.model)>=1e20,'model']=np.nan
-        f=f.dropna(subset=['observation','model','model_time','latitude','longitude'])
+        f = f.dropna(subset=['observation','model','model_time','latitude','longitude'])
         return str(d.attrs['station']), f.sort_index(), str(d.attrs.get('source_file','')), str(d.attrs.get('source_variables',''))
+
 
 def position(f):
     lon=np.deg2rad(f.longitude.to_numpy())
