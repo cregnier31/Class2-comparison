@@ -93,12 +93,20 @@ def write_class2(model_path, obs, values, model_times, key, model_units,
         if src in obs:
             a = obs[src].broadcast_like(obs.observation).transpose("time")
             observed[dst] = ("time", a.values, clean_attrs(a))
+    for qc_name in ("TIME_QC", "POSITION_QC", "LATITUDE_QC", "LONGITUDE_QC", "PRES", "PRES_QC"):
+        if qc_name in obs:
+            a = obs[qc_name].broadcast_like(obs.observation).transpose("time")
+            observed[qc_name] = ("time", a.values, clean_attrs(a))
     qc_names = [n for n in (obs_name + "_QC", "HCSP_QC", "HCDT_QC") if n in observed]
     if qc_names:
         observed[obs_name].attrs["ancillary_variables"] = " ".join(qc_names)
     if "DEPH_QC" in observed:
         observed.DEPH.attrs["ancillary_variables"] = "DEPH_QC"
     observed.time.attrs.update(time_attrs)
+    if "TIME_QC" in observed:
+        observed.time.attrs["ancillary_variables"] = "TIME_QC"
+    if "PRES" in observed and "PRES_QC" in observed:
+        observed.PRES.attrs["ancillary_variables"] = "PRES_QC"
     observed["model_time"] = ("time", np.asarray(model_times))
     observed.model_time.attrs["long_name"] = "Timestamp of nearest model sample"
     # Both files share the observation timestamp and calendar. model_time
