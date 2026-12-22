@@ -11,9 +11,15 @@
 
 """Submit hourly surface Class2 generation, or the legacy MPI workflow."""
 import argparse
+import logging
+import sys
 import os
 from pathlib import Path
 import subprocess
+
+logging.basicConfig(level=logging.INFO, stream=sys.stdout,
+                    format="%(asctime)s %(levelname)-8s | %(name)s | %(message)s")
+logger = logging.getLogger("CLASS2_LAUNCHER")
 
 
 def main():
@@ -42,7 +48,7 @@ def main():
     if not executable.is_file():
         parser.error(f"Executable not found: {executable}; specify --workdir")
     os.chdir(workdir)
-    print(f"Working directory: {workdir}", flush=True)
+    logger.info("Working directory: %s", workdir)
     env = os.environ.copy()
     env["HDF5_USE_FILE_LOCKING"] = "FALSE"
     for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
@@ -64,7 +70,7 @@ def main():
         nb_process = int(env.get("SLURM_NTASKS", "1"))
         if nb_process < 1:
             parser.error("Invalid SLURM task count")
-        print(f"Surface MPI processes: {nb_process}", flush=True)
+        logger.info("Surface MPI processes: %s", nb_process)
         cmd = [str(Path(args.python_bin).with_name("mpirun")), "-np",
                str(nb_process), args.python_bin, str(executable), args.system, args.month,
                "--variables", *args.variables, "--output", output,
@@ -77,9 +83,13 @@ def main():
             cmd.append("--geographic-currents")
         if args.derived_currents:
             cmd.append("--derived-currents")
-    print("Launching:", " ".join(cmd), flush=True)
-    subprocess.run(cmd, env=env, check=True)
-    print("Class2 generation completed", flush=True)
+    logger.info("Launching: %s", " ".join(cmd))
+    try:
+        subprocess.run(cmd, env=env, check=True)
+    except (OSError, subprocess.CalledProcessError):
+        logger.exception("Class2 generation failed")
+        raise
+    logger.info("Class2 generation completed")
 
 
 if __name__ == "__main__":
