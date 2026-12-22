@@ -49,6 +49,13 @@ def model_grid(ds, field):
     raise ValueError("Native model longitude/latitude not found")
 
 
+def station_name(path, month):
+    station = path.stem.split("_MO_", 1)[-1]
+    if station.endswith("_" + month):
+        station = station[:-(len(month) + 1)]
+    return station
+
+
 def run_field(args, cfg, key, obs_files, comm):
     rank = comm.Get_rank()
     started = time.monotonic()
@@ -95,43 +102,63 @@ def run_field(args, cfg, key, obs_files, comm):
         if not times.is_unique:
             raise ValueError("Duplicate model timestamps")
         errors = []
+        station_rows = []
         written = set()
         count = 0
         diagnostics = dict(inspected=0, absent_variable=0, no_valid_qc_depth=0,
                            no_surface_data=0, no_data_in_month=0, no_model_pairs=0)
         for path in obs_files:
             diagnostics['inspected'] += 1
+            row = dict(file=path.name, station=station_name(path, args.month),
+                       variable=key, rank=rank, status="skipped",
+                       reason="absent_variable", stage="read_observations")
+            station_rows.append(row)
             try:
                 obs = read_physical_mooring(path, quantity,
                     allow_derived_currents=args.derived_currents)
+                if obs is not None:
+                    row.update(source_variables=obs.attrs.get("source_variables"),
+                               depth_qc_available=obs.attrs.get("depth_qc_available"),
+                               n_after_qc_depth=int(obs.observation.notnull().sum().item()))
                 if obs is None:
                     diagnostics['absent_variable'] += 1
                     continue
                 if not obs.observation.notnull().any().item():
+                    row.update(reason="no_valid_qc_depth", stage="quality_control")
                     diagnostics['no_valid_qc_depth'] += 1
                     continue
+                row["stage"] = "surface_selection"
                 obs = select_surface(obs, args.max_depth)
+                row["n_surface"] = int(obs.observation.notnull().sum().item())
                 if not obs.observation.notnull().any().item():
+                    row["reason"] = "no_surface_data"
                     diagnostics['no_surface_data'] += 1
                     continue
+                row["stage"] = "month_selection"
                 obs = obs.where((obs.time >= np.datetime64(start)) &
                                 (obs.time < np.datetime64(end)), drop=True)
+                row["n_in_month"] = int(obs.observation.notnull().sum().item())
                 if not obs.observation.notnull().any().item():
+                    row["reason"] = "no_data_in_month"
                     diagnostics['no_data_in_month'] += 1
                     continue
+                row["stage"] = "observation_position"
                 lat = float(obs.latitude.mean(skipna=True))
                 lon_rad = np.deg2rad(obs.longitude.values)
                 lon = float(np.rad2deg(np.arctan2(np.nanmean(np.sin(lon_rad)),
                                                   np.nanmean(np.cos(lon_rad)))))
                 if not np.isfinite(lat) or not np.isfinite(lon):
                     raise ValueError("Invalid observation position")
-                pending.append((path, obs, lon, lat))
+                row.update(longitude=lon, latitude=lat, stage="spatial_matching",
+                           status="pending", reason="")
+                pending.append((path, obs, lon, lat, row))
             except Exception as exc:
+                row.update(status="error", reason="exception", error=str(exc))
                 errors.append({"file": path.name, "error": str(exc)})
         prepared = comm.reduce(len(pending), op=MPI.SUM, root=0)
         if rank == 0:
             logger.info(f'{key}: {prepared} moorings passed observation screening; spatial matching')
-        positions = [(lon, lat) for _, _, lon, lat in pending]
+        positions = [(lon, lat) for _, _, lon, lat, _ in pending]
         batches = node.gather(positions, root=0)
         matches = None
         if node.Get_rank() == 0:
@@ -149,22 +176,32 @@ def run_field(args, cfg, key, obs_files, comm):
         comm.Barrier()
         if rank == 0:
             logger.info(f'{key}: spatial matching complete; extracting model series and writing NetCDF')
-        for (path, obs, lon, lat), (chord, ij, model_lon, model_lat) in zip(pending, local_matches):
+        for (path, obs, lon, lat, row), (chord, ij, model_lon, model_lat) in zip(pending, local_matches):
             try:
                 km = 6371 * 2 * np.arcsin(min(1., chord / 2))
+                row.update(distance_km=float(km), model_longitude=model_lon,
+                           model_latitude=model_lat)
                 if km > args.max_distance_km:
+                    row["reason"] = "distance_exceeded"
                     raise ValueError(f"Nearest wet cell too far: {km:.2f} km")
+                row["stage"] = "time_matching"
                 series = field.isel(dict(zip(dims, ij)))
                 ot = pd.DatetimeIndex(obs.time.values)
                 indices = times.get_indexer(ot, method="nearest",
                     tolerance=pd.Timedelta(minutes=args.tolerance_minutes))
+                finite_obs = np.isfinite(obs.observation.values)
+                row["n_time_matches"] = int(np.sum((indices >= 0) & finite_obs))
                 safe = np.maximum(indices, 0)
+                row["stage"] = "model_extraction"
                 values = series.isel(time_counter=xr.DataArray(safe, dims="time")).values
                 values = np.asarray(values, dtype=float)
                 values[(indices < 0) | (np.abs(values) >= 1e20)] = np.nan
                 mt = times.values[safe].copy()
                 mt[indices < 0] = np.datetime64("NaT")
-                if not np.any(np.isfinite(values) & np.isfinite(obs.observation.values)):
+                row["n_model_pairs"] = int(np.sum(np.isfinite(values) & finite_obs))
+                if not row["n_model_pairs"]:
+                    row.update(status="skipped", reason=(
+                        "no_time_matches" if not row["n_time_matches"] else "no_model_pairs"))
                     diagnostics["no_model_pairs"] += 1
                     continue
                 obs["model"] = ("time", values)
@@ -174,9 +211,8 @@ def run_field(args, cfg, key, obs_files, comm):
                     model_longitude=model_lon, model_latitude=model_lat,
                     distance_km=float(km), model_system=args.system,
                     max_depth_m=args.max_depth, tolerance_minutes=args.tolerance_minutes)
-                station = path.stem.split("_MO_", 1)[-1]
-                if station.endswith("_" + args.month):
-                    station = station[:-(len(args.month) + 1)]
+                row["stage"] = "write_output"
+                station = row["station"]
                 obs_code = {"SST": "TEMP", "SSS": "PSAL", "U": "EWCT", "V": "NSCT"}[key]
                 name = f"{station}_MOD_TS_GLOMFC-PU_{args.system}_{args.month}_{obs_code}.nc"
                 if name in written:
@@ -185,14 +221,28 @@ def run_field(args, cfg, key, obs_files, comm):
                 obs.to_netcdf(output / name)
                 written.add(name)
                 count += 1
+                row.update(status="written", reason="", output_file=name, stage="complete")
             except Exception as exc:
+                row.update(status="error", reason=row["reason"] or "exception",
+                           error=str(exc))
                 errors.append({"file": path.name, "error": str(exc)})
         diagnostics.update(outputs=count, errors=len(errors))
-        gathered = comm.gather((diagnostics, errors), root=0)
+        gathered = comm.gather((diagnostics, errors, station_rows), root=0)
         total = None
         if rank == 0:
-            totals = {k: sum(d[k] for d, _ in gathered) for k in diagnostics}
-            all_errors = [e for _, batch in gathered for e in batch]
+            totals = {k: sum(d[k] for d, _, _ in gathered) for k in diagnostics}
+            all_errors = [e for _, batch, _ in gathered for e in batch]
+            rows = [r for _, _, batch in gathered for r in batch]
+            columns = ["file", "station", "variable", "rank", "status", "reason",
+                       "stage", "source_variables", "depth_qc_available",
+                       "n_after_qc_depth", "n_surface", "n_in_month",
+                       "longitude", "latitude", "distance_km", "model_longitude",
+                       "model_latitude", "n_time_matches", "n_model_pairs",
+                       "output_file", "error"]
+            pd.DataFrame(rows, columns=columns).sort_values(["station", "file"]).to_csv(
+                output / "station_diagnostics.csv", index=False)
+            logger.info("%s: station diagnostics written to %s", key,
+                        output / "station_diagnostics.csv")
             pd.DataFrame(all_errors, columns=["file", "error"]).to_csv(output / "errors.csv", index=False)
             pd.DataFrame([totals]).to_csv(output / "diagnostics.csv", index=False)
             logger.info(f"{key}: {totals}")
@@ -232,9 +282,7 @@ def main():
     # Keep identical station names on the same rank to prevent output collisions.
     groups = {}
     for path in obs_files:
-        station = path.stem.split("_MO_", 1)[-1]
-        if station.endswith("_" + args.month):
-            station = station[:-(len(args.month) + 1)]
+        station = station_name(path, args.month)
         groups.setdefault(station, []).append(path)
     local_files = [p for i, group in enumerate(groups.values())
                    if i % comm.Get_size() == rank for p in group]
@@ -254,7 +302,7 @@ def main():
         logger.info(f"Output: {Path(args.output) / args.system / args.month}")
         logger.info("COMPLETED" if all(results.values()) else ("COMPLETED WITH EMPTY VARIABLES" if total else "FAILED: no collocations"))
     if not total:
-        raise SystemExit("No collocations produced; inspect errors.csv")
+        raise SystemExit("No collocations produced; inspect station_diagnostics.csv and errors.csv")
 
 
 if __name__ == "__main__":
