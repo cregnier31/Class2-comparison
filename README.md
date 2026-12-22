@@ -1,6 +1,6 @@
 # Class2 comparison — hourly surface moorings
 
-Monthly validation of GLO12 ocean model surface fields against Copernicus In Situ mooring observations on Belenos. The surface workflow supports temperature, salinity and currents. It is separate from the legacy SST collocation workflow.
+Monthly validation of GLO12 ocean model surface fields against Copernicus In Situ mooring observations on Belenos. The surface workflow supports temperature, salinity and currents, writing model-only Class2 NetCDF files and separate observation/QC companions.
 
 ## Quick start (Belenos)
 
@@ -38,6 +38,7 @@ Use the same Python environment as the collocation job (see below). No new collo
 | `inventory_positions.py` | Extract station positions and map observation availability |
 | `modules/observations.py` | Read observations, QC filtering, derived currents and surface selection |
 | `exe_colloc_surface.py` | MPI hourly model equivalents and station NetCDF generation |
+| `modules/class2_output.py` | Legacy model-only Class2 layout and observation/QC companion writer |
 | `exe_belenos_class2_mooring_GLO12_PQD.py` | SLURM launcher |
 | `Plot_maps_CL2_surface.py` | Monthly station scores, maps, regional summaries; shared paired-data utilities |
 | `Plot_CLASS2_currents.py` | Individual current roses, U/V distributions, time series and mooring locator |
@@ -87,15 +88,15 @@ The physical reader accepts the following flags by default:
 
 | Variable | Meaning | Accepted QC |
 | --- | --- | --- |
-| TEMP | In-situ temperature | 1 |
-| PSAL | Practical salinity | 1 |
-| EWCT | Eastward velocity | 1 |
-| NSCT | Northward velocity | 1 |
-| HCSP | Horizontal current speed | 1 |
-| HCDT | Current direction | 1 |
+| TEMP | In-situ temperature | 1, 2, 3 |
+| PSAL | Practical salinity | 1, 2, 3 |
+| EWCT | Eastward velocity | 1, 2, 3 |
+| NSCT | Northward velocity | 1, 2, 3 |
+| HCSP | Horizontal current speed | 1, 2, 3 |
+| HCDT | Current direction | 1, 2, 3 |
 | DEPH | Measurement depth | 1, 7 |
 
-QC 2 is not accepted. Depth QC 7 permits nominal sensor depths (for example 0.5 m). If DEPH_QC is absent, finite nonnegative depths are used without a depth QC filter. Measurement QC variables are required. The reader checks units and dimensions, masks invalid measurements, and selects the shallowest valid measurement between 0 and 6 m independently at each observation time. No vertical interpolation is performed.
+Depth QC 7 permits nominal sensor depths (for example 0.5 m). If DEPH_QC is absent, finite nonnegative depths are used without a depth QC filter. Measurement QC variables are required. The reader checks units and dimensions, masks invalid measurements, and selects the shallowest valid measurement between 0 and 6 m independently at each observation time. No vertical interpolation is performed.
 
 Example: mooring 1301001 has valid TEMP_QC=1 at 0.5 m with DEPH_QC=7; that level now passes the QC filter. The original QC flags and accepted flag sets are retained in the output.
 
@@ -106,7 +107,7 @@ Direct EWCT/NSCT components take precedence. With `--derived-currents`, an absen
 - U = HCSP × sin(HCDT × pi / 180)
 - V = HCSP × cos(HCDT × pi / 180)
 
-RAMA metadata identifies HCDT as current **to** direction relative to true north, in degrees, and HCSP as speed in m/s. Both measurement QC flags must be 1, speed nonnegative, direction within 0–360 degrees and depths equal. The depth QC and surface limits above also apply. Verify the direction convention for other platforms. Derived output has source_variables="HCSP,HCDT".
+RAMA metadata identifies HCDT as current **to** direction relative to true north, in degrees, and HCSP as speed in m/s. Both measurement QC flags must be in 1, 2, 3, speed nonnegative, direction within 0–360 degrees and depths equal. The depth QC and surface limits above also apply. Verify the direction convention for other platforms. Derived output has source_variables="HCSP,HCDT".
 
 ## 5. Model equivalents and MPI
 
@@ -161,6 +162,12 @@ The surface workflow is hourly only. Legacy daily/forecast processing is separat
 ```text
 /scratch/work/regnierc/CLASS2/SURFACE/GLO12V4/202611/
 ├── SST/
+│   ├── *_MOD_TS_GLOMFC-PU_202611_TEMP.nc
+│   ├── observations/
+│   │   └── *_OBS_TS_GLOMFC-PU_202611_TEMP.nc
+│   ├── diagnostics.csv
+│   ├── station_diagnostics.csv
+│   └── errors.csv
 ├── SSS/
 ├── U/
 ├── V/
@@ -174,7 +181,11 @@ The surface workflow is hourly only. Legacy daily/forecast processing is separat
         └── lat5deg/
 ```
 
-Each field directory contains one NetCDF per successfully collocated station, named STATION_MOD_TS_GLOMFC-PU_SYSTEM_YYYYMM_OBSCODE.nc, plus diagnostics.csv and errors.csv. The NetCDF includes observation, model, observation time, model_time, depth, position and QC information; metadata records the source variables, model grid position, distance and matching thresholds.
+Each field directory contains one model-only file per successfully collocated station, named STATION_MOD_TS_GLOMFC-PU_YYYYMM_OBSCODE.nc, and a matching observation/QC file in observations/ named STATION_OBS_TS_GLOMFC-PU_YYYYMM_OBSCODE.nc. The model system is identified by the parent directory and file metadata.
+
+The model file preserves the historical Class2 dimensions: unlimited time, depth=1, forecasts=4 (0, 12, 60, 204 hours). Only lead 0 contains data; unavailable forecast leads are filled with missing values. Both files encode time in hours since 1950-01-01 with Gregorian calendar. The model variable is thetao for SST (legacy identifier, source tos and sea_surface_temperature metadata), sos for SSS, uos for U and vos for V. The singleton model depth is a nominal median valid observation depth, as a reference to the observations, not a vertically interpolated model depth. Model values remain surface-only.
+
+Observation companions contain TEMP/PSAL/EWCT/NSCT, the relevant measurement QC flags (including HCSP_QC/HCDT_QC for derived currents), DEPH, DEPH_QC, LATITUDE, LONGITUDE and model_time (nearest model timestamp). Actual time-dependent measurement depths remain in the companion. Files share the same observation time axis; the plotting reader joins the two and selects forecast lead zero. Older combined files remain readable. diagnostics.csv, errors.csv and station_diagnostics.csv record outcomes for each variable.
 
 ```bash
 squeue -u "$USER"
@@ -186,7 +197,7 @@ ls SST/*1301001*.nc
 ncdump -h SST/*1301001*.nc | grep accepted
 ```
 
-Replace JOBID with the submitted job number. The expected QC metadata is accepted_qc="1" and accepted_depth_qc="1,7". Inspect diagnostics for absent variables, no valid QC/depth, no surface data, no data in month, no model pairs and errors.
+Replace JOBID with the submitted job number. The expected QC metadata is accepted_qc="1,2,3" and accepted_depth_qc="1,7". Inspect diagnostics for absent variables, no valid QC/depth, no surface data, no data in month, no model pairs and errors.
 
 To find derived current files:
 
@@ -198,7 +209,7 @@ for f in U/*.nc; do
 done
 ```
 
-**Reruns:** existing station files are not automatically purged. After changing QC or collocation settings, use a fresh --output root or archive the previous monthly directory before rerunning. Otherwise stale files can contaminate statistics. Pass the same new root to all plot scripts via --root.
+**Reruns:** existing station files are not automatically purged. The legacy filename no longer includes the model system, so use a fresh --output directory when migrating from combined output to avoid duplicates. After changing QC or collocation settings, use a fresh --output root or archive the previous monthly directory before rerunning. Otherwise stale files can contaminate statistics. Pass the same new root to all plot scripts via --root.
 
 ## 7. Monthly statistics and maps
 
