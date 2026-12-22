@@ -113,6 +113,16 @@ def read_physical_mooring(filename, quantity, accepted_qc=None,
                         raise ValueError("Unsupported position dimensions")
                     position = position.isel({dim: 0}, drop=True)
             result[coord.lower()] = position
+        # Preserve auxiliary position/time QC for the observation companion.
+        # These flags are metadata only; they do not change the selection.
+        for qc_name in ("TIME_QC", "POSITION_QC", "LATITUDE_QC", "LONGITUDE_QC", "PRES", "PRES_QC"):
+            if qc_name in ds:
+                try:
+                    result[qc_name] = _aligned(ds[qc_name], result.observation)
+                except ValueError:
+                    # Nonstandard QC dimensions cannot be aligned to records.
+                    # Retain this fact, without rejecting an otherwise valid station.
+                    result.attrs["unmapped_" + qc_name] = str(ds[qc_name].dims)
         result = result.rename({"TIME": "time", "DEPTH": "level"})
         result.observation.attrs["units"] = VARIABLES[name][1]
         result.depth.attrs.update(units="m", positive="down")
