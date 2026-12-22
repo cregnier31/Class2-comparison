@@ -77,9 +77,9 @@ def read_physical_mooring(filename, quantity, accepted_qc=None,
                "u": "EWCT", "v": "NSCT"}
     if quantity not in sources:
         raise ValueError("Unsupported quantity: " + quantity)
-    # Temperature accepts potentially correctable data by policy; other fields remain strict.
+    # Accept good, probably good and potentially correctable physical data.
     if accepted_qc is None:
-        accepted_qc = (1, 2, 3) if quantity == "temperature" else (1,)
+        accepted_qc = (1, 2, 3)
     with xr.open_dataset(filename) as ds:
         name = sources[quantity]
         if name in ds:
